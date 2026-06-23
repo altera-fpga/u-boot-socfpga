@@ -53,9 +53,19 @@ extern const u32 agilex27_handoff_blob_size;
 void agilex27_clkmgr_pll_cfg5_rearm(void);
 void agilex27_pll_enable(void);
 int agilex27_pll_wait_lock(void);
+int agilex27_clkmgr_audit_dv_preset_rates(bool check_clkouts);
+void agilex27_clkmgr_bisect_reg_abs(u32 base, u32 count);
+void agilex27_clkmgr_bisect_cfg5_rearm_done(void);
+void agilex27_clkmgr_bisect_kv_milestone(const char *first_key, int ret);
 void agilex27_clkmgr_refresh_vco_from_csr(void);
 void agilex27_clkmgr_refresh_c_from_csr(void);
 void agilex27_disable_boot_clk_bypass(void);
+
+void agilex27_clkmgr_virtual_platform_minimal_init(void);
+
+int agilex27_clkmgr_refresh_rates_from_csr_if_locked(void);
+
+void agilex27_clkmgr_print_rate_state(void);
 void agilex27_config_main_pll(unsigned long freq);
 void agilex27_config_periph_pll(unsigned long freq);
 

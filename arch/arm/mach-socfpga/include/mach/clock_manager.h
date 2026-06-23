@@ -14,11 +14,50 @@ phys_addr_t socfpga_get_clkmgr_addr(void);
 void cm_wait_for_lock(u32 mask);
 int cm_wait_for_fsm(void);
 void cm_print_clock_quick_summary(void);
+#if IS_ENABLED(CONFIG_AGILEX27_CLKMGR_RUNTIME_AUDIT)
+void cm_print_runtime_clock_tree(void);
+int cm_audit_consumer_clock_rates(void);
+int cm_audit_runtime_clock_trees(void);
+#else
+static inline int cm_audit_runtime_clock_trees(void)
+{
+	return 0;
+}
+#endif
 unsigned long cm_get_mpu_clk_hz(void);
 unsigned int cm_get_qspi_controller_clk_hz(void);
 
 #if defined(CONFIG_ARCH_SOCFPGA_SOC64)
 int cm_set_qspi_controller_clk_hz(u32 clk_hz);
+#endif
+
+/*
+ * Simics and silicon use the production handoff path (embedded demo blob
+ * or the platform handoff). The emulator VP shortcut lives on the
+ * emulator branch.
+ */
+#if IS_ENABLED(CONFIG_ARCH_SOCFPGA_AGILEX27)
+static inline bool agilex27_clkmgr_production_handoff_path(void)
+{
+	return true;
+}
+
+void agilex27_clkmgr_virtual_platform_minimal_init(void);
+int agilex27_clkmgr_refresh_rates_from_csr_if_locked(void);
+void agilex27_clkmgr_print_rate_state(void);
+#else
+static inline void agilex27_clkmgr_virtual_platform_minimal_init(void)
+{
+}
+
+static inline int agilex27_clkmgr_refresh_rates_from_csr_if_locked(void)
+{
+	return 0;
+}
+
+static inline void agilex27_clkmgr_print_rate_state(void)
+{
+}
 #endif
 #endif
 

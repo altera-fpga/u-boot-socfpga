@@ -25,6 +25,7 @@
 
 static struct agilex27_clkmgr_rate_state agilex27_rate_state = {
 	.valid = false,
+	.fabric_csr_trusted = false,
 	.gppll0_vco_hz = AGILEX27_GPPLL0_VCO_HZ,
 	.gppll1_vco_hz = AGILEX27_GPPLL1_VCO_HZ,
 	.gppll2_vco_hz = AGILEX27_GPPLL2_VCO_HZ,
@@ -39,6 +40,21 @@ static struct agilex27_clkmgr_rate_state agilex27_rate_state = {
 };
 
 static bool agilex27_clkmgr_pll_locked __section(".data");
+
+#if IS_ENABLED(CONFIG_AGILEX27_CLKMGR_MMIO_TRACE)
+static void agilex27_mmio_trace_write(const char *ctx, int idx, u32 val, u32 addr)
+{
+	if (idx >= 0)
+		printf("AGILEX27_MMIO: %s[%d] writel(0x%08x, 0x%08x)\n", ctx, idx, val, addr);
+	else
+		printf("AGILEX27_MMIO: %s writel(0x%08x, 0x%08x)\n", ctx, val, addr);
+}
+
+static void agilex27_mmio_trace_read(const char *ctx, u32 addr, u32 val)
+{
+	printf("AGILEX27_MMIO: %s readl(0x%08x)->0x%08x\n", ctx, addr, val);
+}
+#endif
 
 const struct agilex27_clkmgr_rate_state *
 agilex27_clkmgr_rate_state(void)
@@ -435,6 +451,9 @@ static bool agilex27_reg_abs_addr_allowed(u32 addr)
 static inline void agilex27_writel(u32 val, u32 addr)
 {
 	pr_debug("agilex27-clkmgr: writel(0x%08x, 0x%08x)\n", val, addr);
+#if IS_ENABLED(CONFIG_AGILEX27_CLKMGR_MMIO_TRACE)
+	agilex27_mmio_trace_write("clkmgr", -1, val, addr);
+#endif
 	writel(val, (void __iomem *)(uintptr_t)addr);
 }
 
@@ -442,6 +461,9 @@ static inline u32 agilex27_readl(u32 addr)
 {
 	u32 val = readl((const void __iomem *)(uintptr_t)addr);
 
+#if IS_ENABLED(CONFIG_AGILEX27_CLKMGR_MMIO_TRACE)
+	agilex27_mmio_trace_read("clkmgr", addr, val);
+#endif
 	return val;
 }
 
@@ -842,6 +864,7 @@ void agilex27_clkmgr_refresh_vco_from_csr(void)
 	}
 
 	if (any)
+		/* VCO fields now from CSR MAS decode — not fabric trust. */
 		agilex27_rate_state.valid = true;
 }
 
@@ -857,6 +880,43 @@ void agilex27_clkmgr_pll_cfg5_rearm(void)
 				AGILEX27_CLKPLL1_BASE + AGILEX27_CLKPLL_CFG5_OFFSET);
 		agilex27_writel(AGILEX27_CLKPLL_CFG5_REARM_VAL,
 				AGILEX27_CLKPLL2_BASE + AGILEX27_CLKPLL_CFG5_OFFSET);
+	}
+}
+
+#define AGILEX27_HANDOFF_CLKMGR_TOP_ABS_COUNT	9U
+
+void agilex27_clkmgr_bisect_reg_abs(u32 base, u32 count)
+{
+	if (base == AGILEX27_CLKPLL0_BASE)
+		printf("AGILEX27_BISECT: stage2 pll0 preset done (%u regs)\n", count);
+	else if (base == AGILEX27_CLKPLL1_BASE)
+		printf("AGILEX27_BISECT: stage3 pll1 preset done\n");
+	else if (base == AGILEX27_CLKPLL2_BASE)
+		printf("AGILEX27_BISECT: stage4 pll2 preset done\n");
+	else if (base == SOCFPGA_CLKMGR_ADDRESS)
+		printf("AGILEX27_BISECT: stage%u clkmgr_top%s done\n",
+		       count == AGILEX27_HANDOFF_CLKMGR_TOP_ABS_COUNT ? 8 : 9,
+		       count == AGILEX27_HANDOFF_CLKMGR_TOP_ABS_COUNT ? "" : " dividers");
+}
+
+void agilex27_clkmgr_bisect_cfg5_rearm_done(void)
+{
+	printf("AGILEX27_BISECT: stage5 cfg5 rearm done\n");
+}
+
+void agilex27_clkmgr_bisect_kv_milestone(const char *first_key, int ret)
+{
+	if (!strcmp(first_key, "pll_enable"))
+		printf("AGILEX27_BISECT: stage6 pll_enable+lock ret=%d\n", ret);
+	else if (!strcmp(first_key, "gppll0_c0_div")) {
+		printf("AGILEX27_BISECT: stage7 rate_state kv done\n");
+		if (IS_ENABLED(CONFIG_AGILEX27_CLKMGR_MMIO_TRACE)) {
+			ret = agilex27_clkmgr_audit_dv_preset_rates(true);
+			printf("AGILEX27_BISECT: stage7 DV clkout audit ret=%d\n", ret);
+			agilex27_clkmgr_print_rate_state();
+		}
+	} else if (!strcmp(first_key, "boot_clk_bypass_disable")) {
+		printf("AGILEX27_BISECT: stage10 bootmode exit done\n");
 	}
 }
 
@@ -893,6 +953,192 @@ void agilex27_pll_enable(void)
 
 #define AGILEX27_PLL_LOCK_TIMEOUT_MS		50
 
+#define AGILEX27_RATE_AUDIT_TOL_PPM		100
+
+static bool agilex27_rate_hz_match(u64 expect, u64 got)
+{
+	u64 delta;
+
+	if (!expect || !got)
+		return false;
+
+	delta = (expect > got) ? (expect - got) : (got - expect);
+	return delta * 1000000ULL <= expect * AGILEX27_RATE_AUDIT_TOL_PPM;
+}
+
+static void agilex27_rate_audit_print_hz(const char *tag, const char *pll,
+					 const char *out, u64 expect, u64 got)
+{
+	const char *verdict = agilex27_rate_hz_match(expect, got) ?
+			      "PASS" : "FAIL";
+
+	printf("AGILEX27_RATE_AUDIT: %s %s expect %llu Hz CSR %llu Hz %s\n",
+	       pll, out, expect, got, verdict);
+}
+
+int agilex27_clkmgr_audit_dv_preset_rates(bool check_clkouts)
+{
+	static const struct {
+		const char *name;
+		u32 pll_base;
+		u64 expect_vco;
+		u32 expect_c0_div, expect_c1_div, expect_c2_div, expect_c3_div;
+		u64 expect_c0_hz, expect_c1_hz, expect_c2_hz, expect_c3_hz;
+	} plls[] = {
+		{
+			"GPPLL0", AGILEX27_CLKPLL0_BASE,
+			AGILEX27_GPPLL0_VCO_HZ,
+			AGILEX27_GPPLL0_C0_DIV, AGILEX27_GPPLL0_C1_DIV,
+			AGILEX27_GPPLL0_C2_DIV, AGILEX27_GPPLL0_C3_DIV,
+			AGILEX27_GPPLL0_C0_HZ, AGILEX27_GPPLL0_C1_HZ,
+			AGILEX27_GPPLL0_C2_HZ, AGILEX27_GPPLL0_C3_HZ,
+		},
+		{
+			"GPPLL1", AGILEX27_CLKPLL1_BASE,
+			AGILEX27_GPPLL1_VCO_HZ,
+			AGILEX27_GPPLL1_C0_DIV, AGILEX27_GPPLL1_C1_DIV,
+			0, 0,
+			AGILEX27_GPPLL1_C0_HZ, AGILEX27_GPPLL1_C1_HZ,
+			0, 0,
+		},
+		{
+			"GPPLL2", AGILEX27_CLKPLL2_BASE,
+			AGILEX27_GPPLL2_VCO_HZ,
+			AGILEX27_GPPLL2_C0_DIV, AGILEX27_GPPLL2_C1_DIV,
+			0, 0,
+			AGILEX27_GPPLL2_C0_HZ, AGILEX27_GPPLL2_C1_HZ,
+			0, 0,
+		},
+	};
+	const struct agilex27_clkmgr_rate_state *state =
+		agilex27_clkmgr_rate_state();
+	u32 stat = agilex27_readl(AGILEX27_CLKMGR_STAT);
+	int fails = 0;
+	size_t i;
+
+	printf("AGILEX27_RATE_AUDIT: DV SYSPRESET0 bin1 vs CSR MAS decode ");
+	printf("(stat=0x%08x lock pll0=%d pll1=%d pll2=%d)\n",
+	       stat,
+	       !!(stat & AGILEX27_CLKMGR_STAT_PLL0_LOCKED),
+	       !!(stat & AGILEX27_CLKMGR_STAT_PLL1_LOCKED),
+	       !!(stat & AGILEX27_CLKMGR_STAT_PLL2_LOCKED));
+
+	if (!state || !state->valid) {
+		printf("AGILEX27_RATE_AUDIT: VCO decode invalid — raw cfg CSRs:\n");
+		for (i = 0; i < ARRAY_SIZE(plls); i++) {
+			u32 cfg1 = agilex27_readl(plls[i].pll_base +
+						      AGILEX27_GPPLL_CFG1_OFF);
+			u32 cfg23 = agilex27_readl(plls[i].pll_base +
+						     AGILEX27_GPPLL_CFG23_OFF);
+
+			printf("  %s cfg1=0x%08x cfg23=0x%08x\n",
+			       plls[i].name, cfg1, cfg23);
+		}
+		printf("AGILEX27_RATE_AUDIT: VERDICT FAIL (CSR VCO decode)\n");
+		return -EINVAL;
+	}
+
+	for (i = 0; i < ARRAY_SIZE(plls); i++) {
+		u32 cfg1 = agilex27_readl(plls[i].pll_base +
+					      AGILEX27_GPPLL_CFG1_OFF);
+		u32 cfg23 = agilex27_readl(plls[i].pll_base +
+					     AGILEX27_GPPLL_CFG23_OFF);
+		u64 vco;
+		u64 c0_hz, c1_hz, c2_hz, c3_hz;
+
+		printf("AGILEX27_RATE_AUDIT: %s cfg1=0x%08x cfg23=0x%08x\n",
+		       plls[i].name, cfg1, cfg23);
+
+		if (i == 0)
+			vco = state->gppll0_vco_hz;
+		else if (i == 1)
+			vco = state->gppll1_vco_hz;
+		else
+			vco = state->gppll2_vco_hz;
+
+		agilex27_rate_audit_print_hz("VCO", plls[i].name, "",
+					     plls[i].expect_vco, vco);
+		if (!agilex27_rate_hz_match(plls[i].expect_vco, vco))
+			fails++;
+
+		if (!check_clkouts)
+			continue;
+
+		if (i == 0) {
+			c0_hz = vco / (state->gppll0_c0_div ? state->gppll0_c0_div : 1);
+			c1_hz = vco / (state->gppll0_c1_div ? state->gppll0_c1_div : 1);
+			c2_hz = vco / (state->gppll0_c2_div ? state->gppll0_c2_div : 1);
+			c3_hz = vco / (state->gppll0_c3_div ? state->gppll0_c3_div : 1);
+			printf("AGILEX27_RATE_AUDIT: GPPLL0 C div KV %u/%u/%u/%u expect %u/%u/%u/%u\n",
+			       state->gppll0_c0_div, state->gppll0_c1_div,
+			       state->gppll0_c2_div, state->gppll0_c3_div,
+			       plls[i].expect_c0_div, plls[i].expect_c1_div,
+			       plls[i].expect_c2_div, plls[i].expect_c3_div);
+			if (state->gppll0_c0_div != plls[i].expect_c0_div ||
+			    state->gppll0_c1_div != plls[i].expect_c1_div ||
+			    state->gppll0_c2_div != plls[i].expect_c2_div ||
+			    state->gppll0_c3_div != plls[i].expect_c3_div) {
+				printf("AGILEX27_RATE_AUDIT: GPPLL0 C-div KV FAIL\n");
+				fails++;
+			}
+			agilex27_rate_audit_print_hz("C0", "GPPLL0", "",
+						     plls[i].expect_c0_hz, c0_hz);
+			agilex27_rate_audit_print_hz("C1", "GPPLL0", "",
+						     plls[i].expect_c1_hz, c1_hz);
+			agilex27_rate_audit_print_hz("C2", "GPPLL0", "",
+						     plls[i].expect_c2_hz, c2_hz);
+			agilex27_rate_audit_print_hz("C3", "GPPLL0", "",
+						     plls[i].expect_c3_hz, c3_hz);
+			if (!agilex27_rate_hz_match(plls[i].expect_c0_hz, c0_hz) ||
+			    !agilex27_rate_hz_match(plls[i].expect_c1_hz, c1_hz) ||
+			    !agilex27_rate_hz_match(plls[i].expect_c2_hz, c2_hz) ||
+			    !agilex27_rate_hz_match(plls[i].expect_c3_hz, c3_hz))
+				fails++;
+		} else if (i == 1) {
+			c0_hz = vco / (state->gppll1_c0_div ? state->gppll1_c0_div : 1);
+			c1_hz = vco / (state->gppll1_c1_div ? state->gppll1_c1_div : 1);
+			printf("AGILEX27_RATE_AUDIT: GPPLL1 C div KV %u/%u expect %u/%u\n",
+			       state->gppll1_c0_div, state->gppll1_c1_div,
+			       plls[i].expect_c0_div, plls[i].expect_c1_div);
+			if (state->gppll1_c0_div != plls[i].expect_c0_div ||
+			    state->gppll1_c1_div != plls[i].expect_c1_div) {
+				printf("AGILEX27_RATE_AUDIT: GPPLL1 C-div KV FAIL\n");
+				fails++;
+			}
+			agilex27_rate_audit_print_hz("C0", "GPPLL1", "",
+						     plls[i].expect_c0_hz, c0_hz);
+			agilex27_rate_audit_print_hz("C1", "GPPLL1", "",
+						     plls[i].expect_c1_hz, c1_hz);
+			if (!agilex27_rate_hz_match(plls[i].expect_c0_hz, c0_hz) ||
+			    !agilex27_rate_hz_match(plls[i].expect_c1_hz, c1_hz))
+				fails++;
+		} else {
+			c0_hz = vco / (state->gppll2_c0_div ? state->gppll2_c0_div : 1);
+			c1_hz = vco / (state->gppll2_c1_div ? state->gppll2_c1_div : 1);
+			printf("AGILEX27_RATE_AUDIT: GPPLL2 C div KV %u/%u expect %u/%u\n",
+			       state->gppll2_c0_div, state->gppll2_c1_div,
+			       plls[i].expect_c0_div, plls[i].expect_c1_div);
+			if (state->gppll2_c0_div != plls[i].expect_c0_div ||
+			    state->gppll2_c1_div != plls[i].expect_c1_div) {
+				printf("AGILEX27_RATE_AUDIT: GPPLL2 C-div KV FAIL\n");
+				fails++;
+			}
+			agilex27_rate_audit_print_hz("C0", "GPPLL2", "",
+						     plls[i].expect_c0_hz, c0_hz);
+			agilex27_rate_audit_print_hz("C1", "GPPLL2", "",
+						     plls[i].expect_c1_hz, c1_hz);
+			if (!agilex27_rate_hz_match(plls[i].expect_c0_hz, c0_hz) ||
+			    !agilex27_rate_hz_match(plls[i].expect_c1_hz, c1_hz))
+				fails++;
+		}
+	}
+
+	printf("AGILEX27_RATE_AUDIT: VERDICT %s (%d mismatch)\n",
+	       fails ? "FAIL" : "PASS", fails);
+
+	return fails ? -EINVAL : 0;
+}
+
 int agilex27_pll_wait_lock(void)
 {
 	int err;
@@ -901,12 +1147,25 @@ int agilex27_pll_wait_lock(void)
 
 	pr_debug("agilex27-clkmgr: PLL wait-for-lock (poll stat[8/10/12])\n");
 
+#if IS_ENABLED(CONFIG_AGILEX27_CLKMGR_MMIO_TRACE)
+	{
+		u32 stat = readl((const void *)(uintptr_t)AGILEX27_CLKMGR_STAT);
+
+		printf("AGILEX27_MMIO: pll_wait_lock start stat=0x%08x (poll @0x%08x)\n",
+		       stat, (u32)AGILEX27_CLKMGR_STAT);
+	}
+#endif
+
 	err = wait_for_bit_le32((const void *)(uintptr_t)AGILEX27_CLKMGR_STAT,
 				AGILEX27_CLKMGR_STAT_ALL_LOCKED, true,
 				AGILEX27_PLL_LOCK_TIMEOUT_MS, false);
 	if (err) {
 		u32 stat = readl((const void *)(uintptr_t)AGILEX27_CLKMGR_STAT);
 
+#if IS_ENABLED(CONFIG_AGILEX27_CLKMGR_MMIO_TRACE)
+		agilex27_mmio_trace_read("pll_wait_lock timeout", AGILEX27_CLKMGR_STAT,
+					 stat);
+#endif
 		pr_err("agilex27-clkmgr: PLL lock timeout, stat=0x%08x (locked: pll0=%d pll1=%d pll2=%d)\n",
 		       stat,
 		       !!(stat & AGILEX27_CLKMGR_STAT_PLL0_LOCKED),
@@ -917,6 +1176,7 @@ int agilex27_pll_wait_lock(void)
 
 	agilex27_clkmgr_refresh_vco_from_csr();
 	agilex27_clkmgr_refresh_c_from_csr();
+	agilex27_rate_state.fabric_csr_trusted = true;
 	agilex27_clkmgr_pll_locked = true;
 
 	return 0;
@@ -942,6 +1202,7 @@ void agilex27_disable_boot_clk_bypass(void)
 
 		pr_err("agilex27-clkmgr: BUSY did not clear after BOOTMODE exit, stat=0x%08x\n",
 		       stat);
+		hang();
 	}
 
 	clrbits_le32((void *)(uintptr_t)(SOCFPGA_CLKMGR_ADDRESS +
@@ -950,6 +1211,110 @@ void agilex27_disable_boot_clk_bypass(void)
 	clrbits_le32((void *)(uintptr_t)(SOCFPGA_CLKMGR_ADDRESS +
 					 AGILEX27_CLKMGR_PERICTL_EXTCNTRST),
 		     AGILEX27_PERICTL_EXTCNTRST_RELEASE);
+}
+
+void agilex27_clkmgr_virtual_platform_minimal_init(void)
+{
+	agilex27_disable_boot_clk_bypass();
+	agilex27_clkmgr_refresh_rates_from_csr_if_locked();
+}
+
+/*
+ * Simics / silicon: refresh VCO and C-div from locked PLL CSRs.
+ * CLKMGR-top mux/div/gate stay CSR-backed.
+ */
+int agilex27_clkmgr_refresh_rates_from_csr_if_locked(void)
+{
+	u32 stat = agilex27_readl(AGILEX27_CLKMGR_STAT);
+
+	if ((stat & AGILEX27_CLKMGR_STAT_ALL_LOCKED) ==
+	    AGILEX27_CLKMGR_STAT_ALL_LOCKED) {
+		agilex27_clkmgr_refresh_vco_from_csr();
+		agilex27_clkmgr_refresh_c_from_csr();
+		agilex27_rate_state.fabric_csr_trusted = true;
+		agilex27_clkmgr_pll_locked = true;
+	} else {
+		return agilex27_pll_wait_lock();
+	}
+
+	pr_info("agilex27-clkmgr: rates from CSR (no GPPLL reprogram)\n");
+	pr_info("  GPPLL0 VCO %llu Hz  C %u/%u/%u/%u\n",
+		agilex27_rate_state.gppll0_vco_hz,
+		agilex27_rate_state.gppll0_c0_div,
+		agilex27_rate_state.gppll0_c1_div,
+		agilex27_rate_state.gppll0_c2_div,
+		agilex27_rate_state.gppll0_c3_div);
+	pr_info("  GPPLL1 VCO %llu Hz  C %u/%u\n",
+		agilex27_rate_state.gppll1_vco_hz,
+		agilex27_rate_state.gppll1_c0_div,
+		agilex27_rate_state.gppll1_c1_div);
+	pr_info("  GPPLL2 VCO %llu Hz  C %u/%u\n",
+		agilex27_rate_state.gppll2_vco_hz,
+		agilex27_rate_state.gppll2_c0_div,
+		agilex27_rate_state.gppll2_c1_div);
+
+	return 0;
+}
+
+void agilex27_clkmgr_print_rate_state(void)
+{
+	const struct agilex27_clkmgr_rate_state *state = agilex27_clkmgr_rate_state();
+	u32 stat = agilex27_readl(AGILEX27_CLKMGR_STAT);
+	u64 hz;
+
+	printf("clkmgr: CLKMGR stat=0x%08x (pll0=%d pll1=%d pll2=%d)\n",
+	       stat,
+	       !!(stat & AGILEX27_CLKMGR_STAT_PLL0_LOCKED),
+	       !!(stat & AGILEX27_CLKMGR_STAT_PLL1_LOCKED),
+	       !!(stat & AGILEX27_CLKMGR_STAT_PLL2_LOCKED));
+
+	if (!state || !state->valid) {
+		static const struct {
+			u32 base;
+			const char *name;
+		} plls[] = {
+			{ AGILEX27_CLKPLL0_BASE, "GPPLL0" },
+			{ AGILEX27_CLKPLL1_BASE, "GPPLL1" },
+			{ AGILEX27_CLKPLL2_BASE, "GPPLL2" },
+		};
+		size_t i;
+
+		printf("GPPLL CSR rates: VCO decode failed — raw CSRs:\n");
+		for (i = 0; i < ARRAY_SIZE(plls); i++) {
+			u32 cfg1 = agilex27_readl(plls[i].base + AGILEX27_GPPLL_CFG1_OFF);
+			u32 cfg23 = agilex27_readl(plls[i].base + AGILEX27_GPPLL_CFG23_OFF);
+
+			printf("  %s cfg1=0x%08x cfg23=0x%08x\n", plls[i].name, cfg1, cfg23);
+		}
+		return;
+	}
+
+	printf("GPPLL CSR rates (Simics readback, no reprogram):\n");
+
+	printf("  GPPLL0 VCO %llu kHz  C %u/%u/%u/%u\n",
+	       state->gppll0_vco_hz / 1000,
+	       state->gppll0_c0_div, state->gppll0_c1_div,
+	       state->gppll0_c2_div, state->gppll0_c3_div);
+	hz = state->gppll0_vco_hz / (state->gppll0_c0_div ? state->gppll0_c0_div : 1);
+	printf("    C0 %llu kHz  C1 %llu kHz  C2 %llu kHz  C3 %llu kHz\n",
+	       hz / 1000,
+	       (state->gppll0_vco_hz / (state->gppll0_c1_div ? state->gppll0_c1_div : 1)) / 1000,
+	       (state->gppll0_vco_hz / (state->gppll0_c2_div ? state->gppll0_c2_div : 1)) / 1000,
+	       (state->gppll0_vco_hz / (state->gppll0_c3_div ? state->gppll0_c3_div : 1)) / 1000);
+	printf("  GPPLL1 VCO %llu kHz  C %u/%u\n",
+	       state->gppll1_vco_hz / 1000,
+	       state->gppll1_c0_div, state->gppll1_c1_div);
+	hz = state->gppll1_vco_hz / (state->gppll1_c0_div ? state->gppll1_c0_div : 1);
+	printf("    comp0/DSU parent %llu kHz / %llu kHz\n",
+	       hz / 1000,
+	       (state->gppll1_vco_hz / (state->gppll1_c1_div ? state->gppll1_c1_div : 1)) / 1000);
+	printf("  GPPLL2 VCO %llu kHz  C %u/%u\n",
+	       state->gppll2_vco_hz / 1000,
+	       state->gppll2_c0_div, state->gppll2_c1_div);
+	hz = state->gppll2_vco_hz / (state->gppll2_c0_div ? state->gppll2_c0_div : 1);
+	printf("    core2/3 parent %llu kHz / %llu kHz\n",
+	       hz / 1000,
+	       (state->gppll2_vco_hz / (state->gppll2_c1_div ? state->gppll2_c1_div : 1)) / 1000);
 }
 
 void agilex27_config_main_pll(unsigned long freq)
