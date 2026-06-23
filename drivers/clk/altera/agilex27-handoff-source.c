@@ -35,6 +35,12 @@ void clk_mgr_init_from_blob(void)
 	size_t size;
 	int ret;
 
+	pr_debug("agilex27-clkmgr: handoff start\n");
+	if (IS_ENABLED(CONFIG_AGILEX27_CLKMGR_HANDOFF_EMBED_DEMO)) {
+		pr_info("agilex27-clkmgr: applying demo handoff (V9, SYSPRESET0 bin1)\n");
+		pr_info("agilex27-clkmgr: GPPLL presets from DV; silicon validation pending\n");
+	}
+
 	ret = agilex27_handoff_get_blob(&blob, &size);
 	if (ret) {
 		pr_err("agilex27-handoff: no blob source available (%d)\n", ret);
@@ -44,7 +50,9 @@ void clk_mgr_init_from_blob(void)
 	ret = agilex27_handoff_parse_and_apply(blob, size);
 	if (ret) {
 		pr_err("agilex27-handoff: blob parse/apply failed: %d\n", ret);
-		if (ret == -ETIMEDOUT)
-			hang();
+		hang();
 	}
+
+	if (IS_ENABLED(CONFIG_AGILEX27_CLKMGR_HANDOFF_EMBED_DEMO))
+		pr_info("agilex27-clkmgr: demo handoff applied (V9 SYSPRESET0 bin1)\n");
 }
