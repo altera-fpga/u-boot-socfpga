@@ -76,6 +76,7 @@
 #define INTEL_SIP_SMC_STATUS_OK				0x0
 #define INTEL_SIP_SMC_STATUS_BUSY			0x1
 #define INTEL_SIP_SMC_STATUS_REJECTED			0x2
+#define INTEL_SIP_SMC_STATUS_NO_RESPONSE		0x3
 #define INTEL_SIP_SMC_STATUS_ERROR			0x4
 #define INTEL_SIP_SMC_REG_ERROR				0x5
 #define INTEL_SIP_SMC_RSU_ERROR				0x7
@@ -542,5 +543,41 @@ INTEL_SIP_SMC_FAST_CALL_VAL(INTEL_SIP_SMC_FUNCID_FPGA_CONFIG_COMPLETED_WRITE)
 #define INTEL_SIP_SMC_FUNCID_GET_USERCODE	61
 #define INTEL_SIP_SMC_GET_USERCODE \
 	INTEL_SIP_SMC_FAST_CALL_VAL(INTEL_SIP_SMC_FUNCID_GET_USERCODE)
+
+/*
+ * Request INTEL_SIP_SMC_ASYNC_FCS_SEND_CERTIFICATE
+ *
+ * Send a signed certificate to the SDM. Payloads that fit in one mailbox
+ * command are asynchronous in ATF. When the header plus payload would exceed
+ * MBOX_CMD_MAX_WORD (1024 words), i.e. PQC certificate, the request is
+ * completed inside this call: ATF selects CHUNK_SEND / CERTIFICATE_EX and
+ * returns the SDM result directly.
+ *
+ * Call register usage:
+ * a0 INTEL_SIP_SMC_ASYNC_FCS_SEND_CERTIFICATE
+ * a1 request header; bits [7:4] client ID and [3:0] job ID
+ * a2 physical address of the certificate block
+ * a3 size of the certificate block, in bytes
+ * a4-a7 not used
+ *
+ * Return status:
+ * a0 INTEL_SIP_SMC_STATUS_OK, INTEL_SIP_SMC_STATUS_ERROR or
+ *    INTEL_SIP_SMC_STATUS_REJECTED
+ * a1 SDM mailbox error (0 on success)
+ * a2 certificate process status (valid for the chunked PQC path,
+ *    including when a1 is a command error)
+ */
+#define INTEL_SIP_SMC_ASYNC_FUNCID_FCS_SEND_CERTIFICATE	0x131
+#define INTEL_SIP_SMC_ASYNC_FCS_SEND_CERTIFICATE \
+	INTEL_SIP_SMC_STD_CALL_VAL(\
+		INTEL_SIP_SMC_ASYNC_FUNCID_FCS_SEND_CERTIFICATE)
+
+/*
+ * Poll one asynchronous SMC transaction. a1 carries the same client and
+ * job identifier used to submit the transaction.
+ */
+#define INTEL_SIP_SMC_ASYNC_FUNCID_RESP_POLL		0xC8
+#define INTEL_SIP_SMC_ASYNC_RESP_POLL \
+	INTEL_SIP_SMC_STD_CALL_VAL(INTEL_SIP_SMC_ASYNC_FUNCID_RESP_POLL)
 
 #endif
