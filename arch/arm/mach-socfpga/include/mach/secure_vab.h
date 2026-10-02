@@ -17,7 +17,7 @@
 #define SDM_CERT_MAGIC_NUM		0x25D04E7F
 #define FCS_HPS_VAB_MAGIC_NUM		0xD0564142
 
-#define MAX_CERT_SIZE			(SZ_4K)
+#define MAX_CERT_SIZE			(36 * SZ_1K)
 
 /*
  * struct fcs_hps_vab_certificate_data

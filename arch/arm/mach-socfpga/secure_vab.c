@@ -72,6 +72,33 @@ static size_t get_img_size(u8 *img_buf, size_t img_buf_sz)
 }
 
 /*
+ * Send one VAB certificate to the SDM. U-Boot proper goes through ATF,
+ * which picks CERTIFICATE or CERTIFICATE_EX. SPL runs before ATF and
+ * picks the command itself.
+ */
+static int vab_submit_cert(u32 *cert, u32 len_bytes, u32 *resp_len, u32 *resp)
+{
+	u32 len_words = len_bytes / sizeof(u32);
+
+	if (!IS_ENABLED(CONFIG_XPL_BUILD) && IS_ENABLED(CONFIG_SPL_ATF))
+		return smc_send_certificate(cert, len_bytes, resp_len, resp);
+
+	/*
+	 * A legacy command is one header word plus len_words argument words;
+	 * when that would overflow the SDM command buffer (MBOX_CMD_MAX_WORD
+	 * words, header included) escalate to CHUNK_SEND. CERTIFICATE_EX carries
+	 * its own reserved words, so skip the leading word (cert[0]).
+	 */
+	if (len_words + 1 > MBOX_CMD_MAX_WORD)
+		return mbox_send_cmd_chunked(MBOX_ID_UBOOT,
+					     MBOX_CMD_CERTIFICATE_EX, cert + 1,
+					     len_words - 1, resp_len, resp);
+
+	return mbox_send_cmd(MBOX_ID_UBOOT, MBOX_VAB_SRC_CERT, MBOX_CMD_DIRECT,
+			     len_words, cert, 0, resp_len, resp);
+}
+
+/*
  * Vendor Authorized Boot (VAB) is a security feature for authenticating
  * the images such as U-Boot, ARM trusted Firmware, Linux kernel,
  * device tree blob and etc loaded from FIT. User can also trigger
@@ -96,8 +123,10 @@ int socfpga_vendor_authentication(void **p_image, size_t *p_size)
 	u8 hash384[SHA384_SUM_LEN];
 	u64 img_addr, mbox_data_addr;
 	size_t img_sz, mbox_data_sz;
-	u8 *cert_hash_ptr, *mbox_relocate_data_addr;
+	u8 *cert_hash_ptr;
+	u32 *mbox_relocate_data_addr;
 	u32 resp = 0, resp_len = 1;
+	u32 cert_len;
 	int ret;
 
 	img_addr = (uintptr_t)*p_image;
@@ -138,6 +167,12 @@ int socfpga_vendor_authentication(void **p_image, size_t *p_size)
 	/* Size in word (32bits) */
 	mbox_data_sz = (ALIGN(*p_size - img_sz, sizeof(u32))) >> 2;
 
+	if (mbox_data_sz * sizeof(u32) > MBOX_PQC_LARGE_CERT_MAX_BYTE) {
+		printf("VAB certificate exceeds SDM PQC limit (%u bytes)!\n",
+		       MBOX_PQC_LARGE_CERT_MAX_BYTE);
+		return -E2BIG;
+	}
+
 	debug("mbox_data_addr = 0x%016llx\n", mbox_data_addr);
 	debug("mbox_data_sz = %ld words\n", mbox_data_sz);
 
@@ -146,35 +181,37 @@ int socfpga_vendor_authentication(void **p_image, size_t *p_size)
 	 * to send mailbox command because ATF only able to access first
 	 * memory block.
 	 */
-	mbox_relocate_data_addr = (u8 *)malloc(mbox_data_sz * sizeof(u32));
+	mbox_relocate_data_addr = malloc(mbox_data_sz * sizeof(u32));
 	if (!mbox_relocate_data_addr) {
 		puts("Out of memory for VAB certificate relocation!\n");
 		return -ENOMEM;
 	}
 
-	memcpy(mbox_relocate_data_addr, (u8 *)mbox_data_addr, mbox_data_sz * sizeof(u32));
-	*(u32 *)mbox_relocate_data_addr = 0;
+	memcpy(mbox_relocate_data_addr, (u8 *)mbox_data_addr,
+	       mbox_data_sz * sizeof(u32));
+	*mbox_relocate_data_addr = 0;
 
 	debug("mbox_relocate_data_addr = 0x%p\n", mbox_relocate_data_addr);
 
+	cert_len = mbox_data_sz * sizeof(u32);
+
 	do {
-		if (!IS_ENABLED(CONFIG_XPL_BUILD) && IS_ENABLED(CONFIG_SPL_ATF)) {
-			/* Invoke SMC call to ATF to send the VAB certificate to SDM */
-			ret  = smc_send_mailbox(MBOX_VAB_SRC_CERT, mbox_data_sz,
-						(u32 *)mbox_relocate_data_addr, 0, &resp_len,
-						&resp);
-		} else {
-			/* Send the VAB certficate to SDM for authentication */
-			ret = mbox_send_cmd(MBOX_ID_UBOOT, MBOX_VAB_SRC_CERT,
-					    MBOX_CMD_DIRECT, mbox_data_sz,
-					    (u32 *)mbox_relocate_data_addr, 0, &resp_len,
-					    &resp);
-		}
-		/* If SDM is not available, just delay 50ms and retry again */
-		if (ret == MBOX_RESP_DEVICE_BUSY)
-			mdelay(50);
-		else
+		/* A busy reply leaves no process status behind */
+		resp = 0;
+		resp_len = 1;
+
+		ret = vab_submit_cert(mbox_relocate_data_addr, cert_len,
+				      &resp_len, &resp);
+
+		/*
+		 * CHUNK_SEND is a stateful session with no protocol retry,
+		 * so only a certificate that fits one command is resent.
+		 */
+		if (ret != MBOX_RESP_DEVICE_BUSY ||
+		    mbox_data_sz + 1 > MBOX_CMD_MAX_WORD)
 			break;
+
+		mdelay(50);
 	} while (--retry_count);
 
 	/* Free the relocate certificate memory space */
