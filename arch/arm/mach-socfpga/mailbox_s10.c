@@ -14,6 +14,7 @@
 #include <asm/secure.h>
 #include <asm/system.h>
 #include <hang.h>
+#include <malloc.h>
 #include <wait_bit.h>
 
 #define MBOX_READL(reg)			\
@@ -143,6 +144,14 @@ static __always_inline int mbox_prepare_cmd_only(u8 id, u32 cmd,
 	if (cmd > MBOX_MAX_CMD_INDEX)
 		return -EINVAL;
 
+	/*
+	 * A command occupies one header word plus @len argument words in the
+	 * SDM command buffer, which holds MBOX_CMD_MAX_WORD words in total
+	 * (header included). Reject anything that would overflow it.
+	 */
+	if (len + 1 > MBOX_CMD_MAX_WORD)
+		return -E2BIG;
+
 	header = MBOX_CMD_HEADER(MBOX_CLIENT_ID_UBOOT, id, len,
 				 (is_indirect) ? 1 : 0, cmd);
 
@@ -190,113 +199,224 @@ static __always_inline int __mbox_rcv_resp(u32 *resp_buf, u32 resp_buf_max_len)
 	return resp_len;
 }
 
+/* Wait up to one second for the doorbell from SDM, then clear it */
+static __always_inline int mbox_wait_sdm_doorbell(void)
+{
+	int ret = 1000;
+
+	do {
+		if (MBOX_READL(MBOX_DOORBELL_FROM_SDM))
+			break;
+		__socfpga_udelay(1000);
+	} while (--ret);
+
+	if (!ret)
+		return -ETIMEDOUT;
+
+	MBOX_WRITEL(0, MBOX_DOORBELL_FROM_SDM);
+
+	return 0;
+}
+
+/*
+ * Wait for one SDM response for @id. The SDM error code in the response
+ * header is returned as a positive value. Payload words are copied when
+ * the caller provides a buffer. A NULL buffer still drains the payload
+ * so a later command is not desynchronized.
+ *
+ * Always inlined: the __secure PSCI callers of mbox_send_cmd_common()
+ * must not call out of the secure section.
+ */
+static __always_inline int mbox_poll_resp(u8 id, u32 *resp_buf_len,
+					  u32 *resp_buf)
+{
+	u32 rin;
+	u32 resp;
+	u32 rout;
+	u32 resp_len;
+	u32 buf_len;
+	int ret;
+	int resp_err;
+
+	while (1) {
+		ret = mbox_wait_sdm_doorbell();
+		if (ret)
+			return ret;
+
+		rout = MBOX_READL(MBOX_ROUT);
+		rin = MBOX_READL(MBOX_RIN);
+		if (rout == rin)
+			continue;
+
+		resp = MBOX_READ_RESP_BUF(rout);
+		rout++;
+		rout %= MBOX_RESP_BUFFER_SIZE;
+		MBOX_WRITEL(rout, MBOX_ROUT);
+
+		if (MBOX_RESP_CLIENT_GET(resp) != MBOX_CLIENT_ID_UBOOT ||
+		    MBOX_RESP_ID_GET(resp) != id)
+			continue;
+
+		resp_err = MBOX_RESP_ERR_GET(resp);
+		if (resp_buf_len) {
+			buf_len = *resp_buf_len;
+			*resp_buf_len = 0;
+		} else {
+			buf_len = 0;
+		}
+
+		resp_len = MBOX_RESP_LEN_GET(resp);
+		while (resp_len) {
+			ret = mbox_polling_resp(rout);
+			if (ret)
+				return ret;
+
+			resp = MBOX_READ_RESP_BUF(rout);
+			rout++;
+			resp_len--;
+			rout %= MBOX_RESP_BUFFER_SIZE;
+			MBOX_WRITEL(rout, MBOX_ROUT);
+			if (buf_len && resp_buf) {
+				resp_buf[*resp_buf_len] = resp;
+				(*resp_buf_len)++;
+				buf_len--;
+			}
+		}
+
+		return resp_err;
+	}
+}
+
 /* Support one command and up to 31 words argument length only */
 static __always_inline int mbox_send_cmd_common(u8 id, u32 cmd, u8 is_indirect,
 						u32 len, u32 *arg, u8 urgent,
 						u32 *resp_buf_len,
 						u32 *resp_buf)
 {
-	u32 rin;
-	u32 resp;
-	u32 rout;
 	u32 status;
-	u32 resp_len;
-	u32 buf_len;
 	int ret;
 
-	if (urgent) {
-		/* Read status because it is toggled */
-		status = MBOX_READL(MBOX_STATUS) & MBOX_STATUS_UA_MSK;
-		/* Write urgent command to urgent register */
-		MBOX_WRITEL(cmd, MBOX_URG);
-		/* write doorbell */
-		MBOX_WRITEL(1, MBOX_DOORBELL_TO_SDM);
-	} else {
+	if (!urgent) {
 		ret = mbox_prepare_cmd_only(id, cmd, is_indirect, len, arg);
 		if (ret)
 			return ret;
+
+		return mbox_poll_resp(id, resp_buf_len, resp_buf);
 	}
 
-	while (1) {
-		ret = 1000;
+	/* Read status because it is toggled */
+	status = MBOX_READL(MBOX_STATUS) & MBOX_STATUS_UA_MSK;
+	/* Write urgent command to urgent register */
+	MBOX_WRITEL(cmd, MBOX_URG);
+	/* write doorbell */
+	MBOX_WRITEL(1, MBOX_DOORBELL_TO_SDM);
 
-		/* Wait for doorbell from SDM */
-		do {
-			if (MBOX_READL(MBOX_DOORBELL_FROM_SDM))
-				break;
-			__socfpga_udelay(1000);
-		} while (--ret);
+	ret = mbox_wait_sdm_doorbell();
+	if (ret)
+		return ret;
 
-		if (!ret)
-			return -ETIMEDOUT;
+	/* Urgent ACK is toggled */
+	if ((MBOX_READL(MBOX_STATUS) & MBOX_STATUS_UA_MSK) ^ status)
+		return 0;
 
-		/* clear interrupt */
-		MBOX_WRITEL(0, MBOX_DOORBELL_FROM_SDM);
+	return -ECOMM;
+}
 
-		if (urgent) {
-			u32 new_status = MBOX_READL(MBOX_STATUS);
+/*
+ * Send an extended command such as CERTIFICATE_EX through CHUNK_SEND.
+ *
+ * The logical stream is:
+ *   [header | extended length | 0 | 0 | data...]
+ * The extended length counts the two zero words and the data words.
+ * Each chunk is acknowledged before the next is sent.
+ *
+ * The last acknowledgment reports success for CHUNK_SEND itself. Its
+ * first payload word is the response header of the extended command,
+ * whose error code is returned, followed by that command's response.
+ */
+int mbox_send_cmd_chunked(u8 id, u32 enc_cmd, u32 *data, u32 data_len,
+			  u32 *resp_buf_len, u32 *resp_buf)
+{
+	u32 hdr[MBOX_CMD_EXT_HDR_WORD];
+	u32 total_word, sent_word = 0;
+	u32 large_msg_byte;
+	u32 ack_len = 0;
+	u32 seq = 0;
+	u32 *chunk;
+	int ret = 0;
+	u32 i;
 
-			/* Urgent ACK is toggled */
-			if ((new_status & MBOX_STATUS_UA_MSK) ^ status)
-				return 0;
+	if (!data || !data_len ||
+	    data_len + MBOX_CMD_EXT_RSVD_WORD > MBOX_CMD_EXT_LEN_MAX_WORD)
+		return -EINVAL;
 
-			return -ECOMM;
+	total_word = MBOX_CMD_EXT_HDR_WORD + data_len;
+	large_msg_byte = total_word * MBOX_WORD_BYTE;
+	if (large_msg_byte > MBOX_PQC_LARGE_CERT_MAX_BYTE)
+		return -E2BIG;
+
+	chunk = malloc((MBOX_CHUNK_MAX_PAYLOAD_WORD + 2) * sizeof(*chunk));
+	if (!chunk)
+		return -ENOMEM;
+
+	hdr[0] = MBOX_CMD_HEADER(MBOX_CLIENT_ID_UBOOT, id,
+				 MBOX_CMD_LEN_EXT_FLAG, 0, enc_cmd);
+	hdr[1] = data_len + MBOX_CMD_EXT_RSVD_WORD;
+	hdr[2] = 0;
+	hdr[3] = 0;
+
+	while (sent_word < total_word) {
+		u32 this_word = total_word - sent_word;
+		u32 chunk_len;
+		u32 chunk_hdr;
+
+		if (this_word > MBOX_CHUNK_MAX_PAYLOAD_WORD)
+			this_word = MBOX_CHUNK_MAX_PAYLOAD_WORD;
+
+		chunk[0] = MBOX_CHUNK_HDR0(this_word * MBOX_WORD_BYTE, seq);
+		chunk[1] = (seq == 0) ? large_msg_byte : 0;
+
+		for (i = 0; i < this_word; i++) {
+			u32 idx = sent_word + i;
+
+			chunk[2 + i] = idx < MBOX_CMD_EXT_HDR_WORD ? hdr[idx] :
+				       data[idx - MBOX_CMD_EXT_HDR_WORD];
 		}
 
-		/* read current response offset */
-		rout = MBOX_READL(MBOX_ROUT);
+		chunk_len = this_word + 2;
+		chunk_hdr = MBOX_CMD_HEADER(MBOX_CLIENT_ID_UBOOT, id,
+					    chunk_len, 0, MBOX_CMD_CHUNK_SEND);
+		ret = mbox_fill_cmd_circular_buff(chunk_hdr, chunk_len, chunk);
+		if (ret)
+			break;
 
-		/* read response valid offset */
-		rin = MBOX_READL(MBOX_RIN);
+		sent_word += this_word;
+		seq++;
 
-		if (rout != rin) {
-			/* Response received */
-			resp = MBOX_READ_RESP_BUF(rout);
-			rout++;
-			/* wrapping around when it reach the buffer size */
-			rout %= MBOX_RESP_BUFFER_SIZE;
-			/* update next ROUT */
-			MBOX_WRITEL(rout, MBOX_ROUT);
+		/* Only the last ACK carries a payload */
+		ack_len = MBOX_CHUNK_MAX_PAYLOAD_WORD + 2;
+		ret = mbox_poll_resp(id, &ack_len, chunk);
+		if (ret)
+			break;
+	}
 
-			/* check client ID and ID */
-			if ((MBOX_RESP_CLIENT_GET(resp) ==
-			     MBOX_CLIENT_ID_UBOOT) &&
-			    (MBOX_RESP_ID_GET(resp) == id)) {
-				int resp_err = MBOX_RESP_ERR_GET(resp);
+	if (!ret && !ack_len)
+		ret = -EIO;
 
-				if (resp_buf_len) {
-					buf_len = *resp_buf_len;
-					*resp_buf_len = 0;
-				} else {
-					buf_len = 0;
-				}
+	if (!ret) {
+		ret = MBOX_RESP_ERR_GET(chunk[0]);
 
-				resp_len = MBOX_RESP_LEN_GET(resp);
-				while (resp_len) {
-					ret = mbox_polling_resp(rout);
-					if (ret)
-						return ret;
-					/* we need to process response buffer
-					 * even caller doesn't need it
-					 */
-					resp = MBOX_READ_RESP_BUF(rout);
-					rout++;
-					resp_len--;
-					rout %= MBOX_RESP_BUFFER_SIZE;
-					MBOX_WRITEL(rout, MBOX_ROUT);
-					if (buf_len) {
-						/* copy response to buffer */
-						resp_buf[*resp_buf_len] = resp;
-						(*resp_buf_len)++;
-						buf_len--;
-					}
-				}
-				return resp_err;
-			}
+		if (resp_buf_len) {
+			u32 n = min(ack_len - 1, *resp_buf_len);
+
+			for (i = 0; i < n && resp_buf; i++)
+				resp_buf[i] = chunk[1 + i];
+			*resp_buf_len = n;
 		}
 	}
 
-	return -EIO;
+	free(chunk);
+	return ret;
 }
 
 static __always_inline int mbox_send_cmd_common_retry(u8 id, u32 cmd,

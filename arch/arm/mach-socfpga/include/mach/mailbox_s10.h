@@ -127,6 +127,30 @@ enum ALT_SDM_MBOX_RESP_CODE {
 #define MBOX_RECONFIG_STATUS	9
 #define MBOX_VAB_SRC_CERT		11
 #define MBOX_FCS_GET_PROVISION		0x7B
+#define MBOX_CMD_CHUNK_SEND			0x90
+#define MBOX_CMD_CERTIFICATE_EX			0x91
+#define MBOX_WORD_BYTE				4U
+#define MBOX_CMD_LEN_EXT_FLAG			0x7FFU
+#define MBOX_CMD_EXT_LEN_MAX_WORD		0xFFFFU
+#define MBOX_CHUNK_SEQ_MASK			0xFFFFU
+#define MBOX_CHUNK_SIZE_SHIFT			16
+#define MBOX_CHUNK_HDR0(size_byte, seq)		((((size_byte) & 0xFFFFU) << \
+						  MBOX_CHUNK_SIZE_SHIFT) | \
+						 ((seq) & MBOX_CHUNK_SEQ_MASK))
+/* SDM command buffer size, command header included */
+#define MBOX_CMD_MAX_WORD			1024U
+/* Two zero words keep extended command data 8-byte aligned */
+#define MBOX_CMD_EXT_RSVD_WORD			2U
+#define MBOX_CMD_EXT_HDR_WORD			(2U + MBOX_CMD_EXT_RSVD_WORD)
+/*
+ * CHUNK_SEND header, chunk header and large message size take three
+ * words. Every chunk but the last must carry exactly this much.
+ */
+#define MBOX_CHUNK_MAX_PAYLOAD_WORD		(MBOX_CMD_MAX_WORD - 3U)
+#define MBOX_CHUNK_MAX_PAYLOAD_BYTE		(MBOX_CHUNK_MAX_PAYLOAD_WORD * \
+						 MBOX_WORD_BYTE)
+/* SDM reassembles CHUNK_SEND into a fixed buffer. */
+#define MBOX_PQC_LARGE_CERT_MAX_BYTE		(36U * 1024U)
 #define MBOX_GET_USERCODE		19
 #define MBOX_QSPI_OPEN		50
 #define MBOX_QSPI_CLOSE		51
@@ -403,6 +427,8 @@ enum MBOX_CFGSTAT_MINOR_ERR_CODE {
 
 int mbox_send_cmd(u8 id, u32 cmd, u8 is_indirect, u32 len, u32 *arg, u8 urgent,
 		  u32 *resp_buf_len, u32 *resp_buf);
+int mbox_send_cmd_chunked(u8 id, u32 enc_cmd, u32 *data, u32 data_len,
+			  u32 *resp_buf_len, u32 *resp_buf);
 int mbox_send_cmd_psci(u8 id, u32 cmd, u8 is_indirect, u32 len, u32 *arg,
 		       u8 urgent, u32 *resp_buf_len, u32 *resp_buf);
 int mbox_send_cmd_only(u8 id, u32 cmd, u8 is_indirect, u32 len, u32 *arg);
