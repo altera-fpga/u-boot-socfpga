@@ -104,6 +104,11 @@ static __always_inline int mbox_write_cmd_buffer(u32 *cin, u32 data,
 
 /* Check for available slot and write to circular buffer.
  * It also update command valid offset (cin) register.
+ *
+ * The circular buffer holds MBOX_CMD_BUFFER_SIZE words, i.e. the header plus
+ * up to 31 argument words at any one time. If @len is larger, the SDM
+ * doorbell is rung whenever the buffer is full and the remaining words are
+ * written as the SDM drains it.
  */
 static __always_inline int mbox_fill_cmd_circular_buff(u32 header, u32 len,
 						       u32 *arg)
@@ -287,7 +292,10 @@ static __always_inline int mbox_poll_resp(u8 id, u32 *resp_buf_len,
 	}
 }
 
-/* Support one command and up to 31 words argument length only */
+/*
+ * Send a single command only; its header plus @len argument words must fit
+ * the SDM command buffer, so @len is limited to MBOX_CMD_MAX_WORD - 1 words.
+ */
 static __always_inline int mbox_send_cmd_common(u8 id, u32 cmd, u8 is_indirect,
 						u32 len, u32 *arg, u8 urgent,
 						u32 *resp_buf_len,
