@@ -80,7 +80,8 @@ void board_boot_order(u32 *spl_boot_list)
 		return;
 
 	length = 1;
-	while (spl_boot_list[length] == spl_boot_list[length - 1])
+	while (length < SPL_BOOT_LIST_LEN &&
+	       spl_boot_list[length] == spl_boot_list[length - 1])
 		length++;
 
 	debug("%s: chosen_node is %d\n", __func__, chosen_node);

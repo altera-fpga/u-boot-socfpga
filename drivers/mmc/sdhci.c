@@ -193,9 +193,15 @@ static int sdhci_transfer_data(struct sdhci_host *host, struct mmc_data *data)
  * increased twice but only if it doesn't exceed global defined maximum.
  * Each function call will use last timeout value.
  */
-#define SDHCI_CMD_MAX_TIMEOUT			3200
 #define SDHCI_CMD_DEFAULT_TIMEOUT		100
-#define SDHCI_READ_STATUS_TIMEOUT		1000
+/*
+ * Stuck inhibit/status on the emulator: stop at one extra try.
+ * A live card returns on the first poll. Silicon keeps the full timeout.
+ */
+#define SDHCI_CMD_MAX_TIMEOUT \
+	(IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU) ? 200 : 3200)
+#define SDHCI_READ_STATUS_TIMEOUT \
+	(IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU) ? 200 : 1000)
 
 #ifdef CONFIG_DM_MMC
 static int sdhci_send_command(struct udevice *dev, struct mmc_cmd *cmd,

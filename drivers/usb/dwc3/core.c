@@ -52,6 +52,12 @@ static void dwc3_set_mode(struct dwc3 *dwc, u32 mode)
 	dwc3_writel(dwc->regs, DWC3_GCTL, reg);
 }
 
+/* PHY settle. Emulator uses 10 ms; silicon keeps the full delay. */
+static void dwc3_settle(unsigned int ms)
+{
+	mdelay(IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU) ? 10 : ms);
+}
+
 /**
  * dwc3_core_soft_reset - Issues core soft reset and PHY reset
  * @dwc: pointer to our context structure
@@ -89,7 +95,7 @@ static int dwc3_core_soft_reset(struct dwc3 *dwc)
 			goto done;
 
 		if (DWC3_VER_IS_WITHIN(DWC31, 190A, ANY) || DWC3_IP_IS(DWC32))
-			mdelay(20);
+			dwc3_settle(20);
 		else
 			udelay(1);
 	} while (--retries);
@@ -104,9 +110,9 @@ done:
 	 * domain (synchronization delay).
 	 */
 	if (DWC3_VER_IS_WITHIN(DWC31, ANY, 180A))
-		mdelay(50);
+		dwc3_settle(50);
 
-	mdelay(100);
+	dwc3_settle(100);
 
 	return 0;
 }
@@ -522,7 +528,7 @@ static void dwc3_phy_setup(struct dwc3 *dwc)
 
 	dwc3_hsphy_mode_setup(dwc);
 
-	mdelay(100);
+	dwc3_settle(100);
 
 	reg = dwc3_readl(dwc->regs, DWC3_GUSB2PHYCFG(0));
 
@@ -546,7 +552,7 @@ static void dwc3_phy_setup(struct dwc3 *dwc)
 
 	dwc3_writel(dwc->regs, DWC3_GUSB2PHYCFG(0), reg);
 
-	mdelay(100);
+	dwc3_settle(100);
 }
 
 /* set global incr burst type configuration registers */
@@ -805,7 +811,7 @@ static int dwc3_core_init_mode(struct dwc3 *dwc)
 static void dwc3_gadget_run(struct dwc3 *dwc)
 {
 	dwc3_writel(dwc->regs, DWC3_DCTL, DWC3_DCTL_RUN_STOP);
-	mdelay(100);
+	dwc3_settle(100);
 }
 
 static void dwc3_core_stop(struct dwc3 *dwc)

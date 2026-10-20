@@ -148,9 +148,16 @@ static int xgmac_probe_resources_socfpga(struct udevice *dev)
 		return ret;
 	}
 
-	ret = dwxgmac_socfpga_do_setphy(dev, modereg);
-	if (ret)
-		return ret;
+	/*
+	 * Skip syscon PHY register write on the Veloce emulator: the system
+	 * manager EMAC PHY control register is in the secure (EL3) address
+	 * space.  The write is done in spl_agilex27.c at EL3 instead.
+	 */
+	if (!IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU)) {
+		ret = dwxgmac_socfpga_do_setphy(dev, modereg);
+		if (ret)
+			return ret;
+	}
 
 	ret = reset_deassert_bulk(&xgmac->reset_bulk);
 	if (ret) {

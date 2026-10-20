@@ -85,7 +85,8 @@ static int cdns_xspi_wait_for_cmd_complete(struct cdns_xspi_plat *cdns_xspi)
 					  irq_status,
 					  (irq_status &
 					   CDNS_XSPI_STIG_DONE),
-					   100000);
+					   (IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU) ?
+					   20000 : 100000));
 
 	irq_status = readl(cdns_xspi->iobase + CDNS_XSPI_INTR_STATUS_REG);
 

@@ -48,6 +48,101 @@
 #include <linux/kernel.h>
 #include "dwc_eth_xgmac.h"
 
+/*
+ * KM PDMA registers are behind an IND window at DMA+0x80/0x84.
+ * MSEL selects the register class; AOFF selects the channel.
+ */
+static int xgmac_ind_write(struct xgmac_priv *xgmac, u32 msel, u32 chan,
+			   u32 val)
+{
+	void __iomem *ind_ctrl = (void __iomem *)(xgmac->regs +
+						  XGMAC_DMA_REGS_BASE +
+						  XGMAC_DMA_IND_CTRL);
+	void __iomem *ind_data = (void __iomem *)(xgmac->regs +
+						  XGMAC_DMA_REGS_BASE +
+						  XGMAC_DMA_IND_DATA);
+	u32 ctrl = (msel << XGMAC_DMA_IND_MSEL_SHIFT) |
+		   (chan << XGMAC_DMA_IND_AOFF_SHIFT) |
+		   XGMAC_DMA_IND_OB;
+	int ret;
+
+	writel(val, ind_data);
+	writel(ctrl, ind_ctrl);
+
+	ret = wait_for_bit_le32(ind_ctrl, XGMAC_DMA_IND_OB, false, 10, false);
+	if (!ret)
+		return 0;
+
+	/*
+	 * Emulator hardware clears OB when the PDMA register is updated.
+	 * Simics km_hps_tsn keeps OB as a plain RW bit and does not apply
+	 * IND_DATA (only a 7-bit field). Clear it and tell the caller to
+	 * mirror TxPBL/RxPBL into DMA_CHx_*_CONTROL, which is where this
+	 * model reads the burst length. Stay on the PDMA path either way.
+	 */
+	writel(0, ind_ctrl);
+	return 1;
+}
+
+static int xgmac_pdma_extcfg_init(struct xgmac_priv *xgmac, u32 txpbl,
+				  u32 rxpbl)
+{
+	u32 txext = (txpbl & XGMAC_PDMA_TXEXTCFG_TXPBL_MASK) <<
+		    XGMAC_PDMA_TXEXTCFG_TXPBL_SHIFT;
+	u32 rxext = XGMAC_PDMA_RXEXTCFG_RXPEN |
+		    ((rxpbl & XGMAC_PDMA_RXEXTCFG_RXPBL_MASK) <<
+		     XGMAC_PDMA_RXEXTCFG_RXPBL_SHIFT);
+	int ret, mirror = 0;
+
+	ret = xgmac_ind_write(xgmac, XGMAC_DMA_IND_MSEL_TXEXTCFG, 0, txext);
+	if (ret < 0)
+		return ret;
+	mirror |= ret;
+
+	ret = xgmac_ind_write(xgmac, XGMAC_DMA_IND_MSEL_TXDESCCTRL, 0,
+			      XGMAC_VDMA_DESCCTRL);
+	if (ret < 0)
+		return ret;
+	mirror |= ret;
+
+	ret = xgmac_ind_write(xgmac, XGMAC_DMA_IND_MSEL_RXEXTCFG, 0, rxext);
+	if (ret < 0)
+		return ret;
+	mirror |= ret;
+
+	ret = xgmac_ind_write(xgmac, XGMAC_DMA_IND_MSEL_RXDESCCTRL, 0,
+			      XGMAC_VDMA_DESCCTRL);
+	if (ret < 0)
+		return ret;
+
+	return mirror | ret;
+}
+
+/* Databook: pulse DSCB after DESCCTRL and the descriptor list addresses. */
+static void xgmac_pdma_pulse_dscb(struct udevice *dev, struct xgmac_priv *xgmac)
+{
+	u32 mode;
+	int ret;
+
+	setbits_le32(&xgmac->dma_regs->mode, XGMAC_DMA_MODE_DSCB);
+	ret = wait_for_bit_le32(&xgmac->dma_regs->mode, XGMAC_DMA_MODE_DSCB,
+				false, 10, false);
+	mode = readl(&xgmac->dma_regs->mode);
+	if (!ret) {
+		printf("%s: KM VDMA DSCB done DMA_MODE=0x%08x\n",
+		       dev->name, mode);
+		return;
+	}
+
+	/*
+	 * Simics may leave DSCB set, the same way it leaves IND OB set.
+	 * Clear it and continue. The emulator clears DSCB itself.
+	 */
+	clrbits_le32(&xgmac->dma_regs->mode, XGMAC_DMA_MODE_DSCB);
+	mode = readl(&xgmac->dma_regs->mode);
+	printf("%s: KM VDMA DSCB timeout DMA_MODE=0x%08x\n", dev->name, mode);
+}
+
 static void *xgmac_alloc_descs(struct xgmac_priv *xgmac, unsigned int num)
 {
 	return memalign(ARCH_DMA_MINALIGN, num * xgmac->desc_size);
@@ -317,6 +412,19 @@ static int xgmac_set_gmii_speed(struct udevice *dev)
 	return 0;
 }
 
+static int xgmac_set_gmii_speed_2500(struct udevice *dev)
+{
+	struct xgmac_priv *xgmac = dev_get_priv(dev);
+	u32 val;
+
+	debug("%s(dev=%p):\n", __func__, dev);
+
+	val = XGMAC_MAC_CONF_SS_2_5G_GMII << XGMAC_MAC_CONF_SS_SHIFT;
+	writel(val, &xgmac->mac_regs->tx_configuration);
+
+	return 0;
+}
+
 static int xgmac_set_mii_speed_100(struct udevice *dev)
 {
 	struct xgmac_priv *xgmac = dev_get_priv(dev);
@@ -361,6 +469,10 @@ static int xgmac_adjust_link(struct udevice *dev)
 	}
 
 	switch (xgmac->phy->speed) {
+	case SPEED_2500:
+		en_calibration = true;
+		ret = xgmac_set_gmii_speed_2500(dev);
+		break;
 	case SPEED_1000:
 		en_calibration = true;
 		ret = xgmac_set_gmii_speed(dev);
@@ -472,12 +584,27 @@ static int xgmac_get_phy_addr(struct xgmac_priv *priv, struct udevice *dev)
 	return reg;
 }
 
+/*
+ * KM Veloce: MTL TXQ0..7 from DV baremetal.
+ * PDMA EXTCFG / DESCCTRL are handled by xgmac_pdma_extcfg_init().
+ * The DMA ring stays at the 8-descriptor software ring.
+ */
+static void xgmac_apply_emu_dv_config(struct xgmac_priv *xgmac)
+{
+	void __iomem *mtl = (void __iomem *)xgmac->mtl_regs;
+	int i;
+
+	for (i = 0; i < 8; i++)
+		writel(XGMAC_EMU_MTL_TXQ_OP_MODE,
+		       mtl + 0x100 + (i * XGMAC_EMU_MTL_TXQ_STRIDE));
+}
+
 static int xgmac_start(struct udevice *dev)
 {
 	struct xgmac_priv *xgmac = dev_get_priv(dev);
 	int ret, i;
 	u32 val, tx_fifo_sz, rx_fifo_sz, tqs, rqs, pbl;
-	ulong last_rx_desc;
+	u32 tx_ring_len, rx_ring_len;
 	ulong desc_pad, address;
 
 	struct xgmac_desc *tx_desc = NULL;
@@ -521,7 +648,17 @@ static int xgmac_start(struct udevice *dev)
 			}
 		}
 
-		xgmac->phy->node = xgmac->phy_of_node;
+		if (IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU)) {
+			/*
+			 * EMU fixed-link: only override phydev->node when
+			 * phy-handle resolved. Otherwise keep the fixed-link
+			 * node from phy_connect_fixed().
+			 */
+			if (addr >= 0 && ofnode_valid(xgmac->phy_of_node))
+				xgmac->phy->node = xgmac->phy_of_node;
+		} else {
+			xgmac->phy->node = xgmac->phy_of_node;
+		}
 		ret = phy_config(xgmac->phy);
 		if (ret < 0) {
 			pr_err("%s phy_config() failed: %d\n", dev->name, ret);
@@ -602,6 +739,11 @@ static int xgmac_start(struct udevice *dev)
 	setbits_le32(&xgmac->mtl_regs->rxq0_operation_mode,
 		     XGMAC_MTL_RXQ0_OPERATION_MODE_EHFC);
 
+	tx_ring_len = XGMAC_DESCRIPTORS_TX - 1;
+	rx_ring_len = XGMAC_DESCRIPTORS_RX - 1;
+	if (IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU))
+		xgmac_apply_emu_dv_config(xgmac);
+
 	/* Configure MAC */
 	clrsetbits_le32(&xgmac->mac_regs->rxq_ctrl0,
 			XGMAC_MAC_RXQ_CTRL0_RXQ0EN_MASK <<
@@ -659,24 +801,6 @@ static int xgmac_start(struct udevice *dev)
 			XGMAC_DMA_SYSBUS_MODE_EAME |
 			XGMAC_DMA_SYSBUS_MODE_UNDEF);
 
-	/* Enable OSP mode */
-	setbits_le32(&xgmac->dma_regs->ch0_tx_control,
-		     XGMAC_DMA_CH0_TX_CONTROL_OSP);
-
-	/* RX buffer size. Must be a multiple of bus width */
-	clrsetbits_le32(&xgmac->dma_regs->ch0_rx_control,
-			XGMAC_DMA_CH0_RX_CONTROL_RBSZ_MASK <<
-			XGMAC_DMA_CH0_RX_CONTROL_RBSZ_SHIFT,
-			XGMAC_MAX_PACKET_SIZE <<
-			XGMAC_DMA_CH0_RX_CONTROL_RBSZ_SHIFT);
-
-	desc_pad = (xgmac->desc_size - sizeof(struct xgmac_desc)) /
-		    xgmac->config->axi_bus_width;
-
-	setbits_le32(&xgmac->dma_regs->ch0_control,
-		     XGMAC_DMA_CH0_CONTROL_PBLX8 |
-		     (desc_pad << XGMAC_DMA_CH0_CONTROL_DSL_SHIFT));
-
 	/*
 	 * Burst length must be < 1/2 FIFO size.
 	 * FIFO size in tqs is encoded as (n / 256) - 1.
@@ -687,15 +811,73 @@ static int xgmac_start(struct udevice *dev)
 	if (pbl > 32)
 		pbl = 32;
 
-	clrsetbits_le32(&xgmac->dma_regs->ch0_tx_control,
-			XGMAC_DMA_CH0_TX_CONTROL_TXPBL_MASK <<
-			XGMAC_DMA_CH0_TX_CONTROL_TXPBL_SHIFT,
-			pbl << XGMAC_DMA_CH0_TX_CONTROL_TXPBL_SHIFT);
+	desc_pad = (xgmac->desc_size - sizeof(struct xgmac_desc)) /
+		    xgmac->config->axi_bus_width;
 
-	clrsetbits_le32(&xgmac->dma_regs->ch0_rx_control,
-			XGMAC_DMA_CH0_RX_CONTROL_RXPBL_MASK <<
-			XGMAC_DMA_CH0_RX_CONTROL_RXPBL_SHIFT,
-			8 << XGMAC_DMA_CH0_RX_CONTROL_RXPBL_SHIFT);
+	if (xgmac->pdma_extcfg) {
+		/*
+		 * KM: TxPBL/RxPBL/RXPEN live in PDMA *EXTCFG via IND.
+		 * VDMA RX_CONTROL only has RBSZ[14:5]|SR; PBL bits are RAZ.
+		 * Match Linux/baremetal: TxPBL=1, no PBLx8, RXEXTCFG=0x81000000.
+		 * Emulator: IND OB clears and EXTCFG holds the burst length.
+		 * Simics: same PDMA writes; OB does not clear, so TxPBL/RxPBL
+		 * are also mirrored into DMA_CHx_*_CONTROL for that model.
+		 */
+		setbits_le32(&xgmac->dma_regs->ch0_control,
+			     desc_pad << XGMAC_DMA_CH0_CONTROL_DSL_SHIFT);
+
+		ret = xgmac_pdma_extcfg_init(xgmac, 1, 1);
+		if (ret < 0) {
+			pr_err("%s pdma_extcfg init failed: %d\n",
+			       dev->name, ret);
+			goto err_shutdown_phy;
+		}
+		printf("%s: KM PDMA TXEXTCFG TxPBL=1 RXEXTCFG=0x81000000 DESCCTRL=0x23\n",
+		       dev->name);
+
+		clrsetbits_le32(&xgmac->dma_regs->ch0_rx_control,
+				XGMAC_DMA_CH0_RX_CONTROL_RBSZ_KM,
+				XGMAC_MAX_PACKET_SIZE &
+				XGMAC_DMA_CH0_RX_CONTROL_RBSZ_KM);
+
+		if (ret > 0) {
+			clrsetbits_le32(&xgmac->dma_regs->ch0_tx_control,
+					XGMAC_DMA_CH0_TX_CONTROL_TXPBL_MASK <<
+					XGMAC_DMA_CH0_TX_CONTROL_TXPBL_SHIFT,
+					1 << XGMAC_DMA_CH0_TX_CONTROL_TXPBL_SHIFT);
+			clrsetbits_le32(&xgmac->dma_regs->ch0_rx_control,
+					XGMAC_DMA_CH0_RX_CONTROL_RXPBL_MASK <<
+					XGMAC_DMA_CH0_RX_CONTROL_RXPBL_SHIFT,
+					1 << XGMAC_DMA_CH0_RX_CONTROL_RXPBL_SHIFT);
+			printf("%s: PDMA TxPBL/RxPBL mirrored to DMA_CH control\n",
+			       dev->name);
+		}
+	} else {
+		setbits_le32(&xgmac->dma_regs->ch0_control,
+			     XGMAC_DMA_CH0_CONTROL_PBLX8 |
+			     (desc_pad << XGMAC_DMA_CH0_CONTROL_DSL_SHIFT));
+
+		/* Enable OSP mode */
+		setbits_le32(&xgmac->dma_regs->ch0_tx_control,
+			     XGMAC_DMA_CH0_TX_CONTROL_OSP);
+
+		/* RX buffer size. Must be a multiple of bus width */
+		clrsetbits_le32(&xgmac->dma_regs->ch0_rx_control,
+				XGMAC_DMA_CH0_RX_CONTROL_RBSZ_MASK <<
+				XGMAC_DMA_CH0_RX_CONTROL_RBSZ_SHIFT,
+				XGMAC_MAX_PACKET_SIZE <<
+				XGMAC_DMA_CH0_RX_CONTROL_RBSZ_SHIFT);
+
+		clrsetbits_le32(&xgmac->dma_regs->ch0_tx_control,
+				XGMAC_DMA_CH0_TX_CONTROL_TXPBL_MASK <<
+				XGMAC_DMA_CH0_TX_CONTROL_TXPBL_SHIFT,
+				pbl << XGMAC_DMA_CH0_TX_CONTROL_TXPBL_SHIFT);
+
+		clrsetbits_le32(&xgmac->dma_regs->ch0_rx_control,
+				XGMAC_DMA_CH0_RX_CONTROL_RXPBL_MASK <<
+				XGMAC_DMA_CH0_RX_CONTROL_RXPBL_SHIFT,
+				8 << XGMAC_DMA_CH0_RX_CONTROL_RXPBL_SHIFT);
+	}
 
 	/* DMA performance configuration */
 	val = (XGMAC_DMA_SYSBUS_MODE_RD_OSR_LMT_MASK <<
@@ -743,35 +925,64 @@ static int xgmac_start(struct udevice *dev)
 	       &xgmac->dma_regs->ch0_txdesc_list_haddress);
 	writel(lower_32_bits(address),
 	       &xgmac->dma_regs->ch0_txdesc_list_address);
-	writel(XGMAC_DESCRIPTORS_TX - 1,
-	       &xgmac->dma_regs->ch0_txdesc_ring_length);
+	writel(tx_ring_len, &xgmac->dma_regs->ch0_txdesc_ring_length);
 	address = (ulong)xgmac_get_desc(xgmac, 0, true);
 	writel(upper_32_bits(address),
 	       &xgmac->dma_regs->ch0_rxdesc_list_haddress);
 	writel(lower_32_bits(address),
 	       &xgmac->dma_regs->ch0_rxdesc_list_address);
-	writel(XGMAC_DESCRIPTORS_RX - 1,
-	       &xgmac->dma_regs->ch0_rxdesc_ring_length);
+	writel(rx_ring_len, &xgmac->dma_regs->ch0_rxdesc_ring_length);
 
-	/* Enable everything */
-	setbits_le32(&xgmac->dma_regs->ch0_tx_control,
-		     XGMAC_DMA_CH0_TX_CONTROL_ST);
-	setbits_le32(&xgmac->dma_regs->ch0_rx_control,
-		     XGMAC_DMA_CH0_RX_CONTROL_SR);
-	setbits_le32(&xgmac->mac_regs->tx_configuration,
-		     XGMAC_MAC_CONF_TE);
-	setbits_le32(&xgmac->mac_regs->rx_configuration,
-		     XGMAC_MAC_CONF_RE);
+	if (xgmac->pdma_extcfg)
+		xgmac_pdma_pulse_dscb(dev, xgmac);
 
-	/* TX tail pointer not written until we need to TX a packet */
+	/*
+	 * Enable DMA/MAC. On EMU the block below applies DV MAC/SysBus values
+	 * (which already include TE/RE) then starts ST/SR.
+	 */
+	if (!IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU)) {
+		setbits_le32(&xgmac->dma_regs->ch0_tx_control,
+			     XGMAC_DMA_CH0_TX_CONTROL_ST);
+		setbits_le32(&xgmac->dma_regs->ch0_rx_control,
+			     XGMAC_DMA_CH0_RX_CONTROL_SR);
+		setbits_le32(&xgmac->mac_regs->tx_configuration,
+			     XGMAC_MAC_CONF_TE);
+		setbits_le32(&xgmac->mac_regs->rx_configuration,
+			     XGMAC_MAC_CONF_RE);
+	}
+
+	/* TX tail pointer updated on each send() via ch0_txdesc_tail_pointer */
 	/*
 	 * Point RX tail pointer at last descriptor. Ideally, we'd point at the
 	 * first descriptor, implying all descriptors were available. However,
 	 * that's not distinguishable from none of the descriptors being
 	 * available.
 	 */
-	last_rx_desc = (ulong)xgmac_get_desc(xgmac, XGMAC_DESCRIPTORS_RX - 1, true);
-	writel(last_rx_desc, &xgmac->dma_regs->ch0_rxdesc_tail_pointer);
+	if (IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU)) {
+		/*
+		 * KM Veloce: DV MAC/SysBus values + start ST/SR.
+		 * Do not rewrite CH0_*_CONTROL PBL fields. Those are RAZ and
+		 * would clobber KM RBSZ[14:5] already programmed above.
+		 * DESCCTRL and RXEXTCFG/TXEXTCFG were set earlier.
+		 */
+		setbits_le32(&xgmac->dma_regs->mode, 0x1000u);
+		writel(XGMAC_EMU_DMA_SYSBUS, &xgmac->dma_regs->sysbus_mode);
+		if (xgmac->phy && xgmac->phy->speed == SPEED_2500)
+			writel(XGMAC_EMU_MAC_TX_CFG_2P5G,
+			       &xgmac->mac_regs->tx_configuration);
+		else
+			writel(XGMAC_EMU_MAC_TX_CFG,
+			       &xgmac->mac_regs->tx_configuration);
+		writel(XGMAC_EMU_MAC_RX_CFG, &xgmac->mac_regs->rx_configuration);
+
+		setbits_le32(&xgmac->dma_regs->ch0_tx_control,
+			     XGMAC_DMA_CH0_TX_CONTROL_ST);
+		setbits_le32(&xgmac->dma_regs->ch0_rx_control,
+			     XGMAC_DMA_CH0_RX_CONTROL_SR);
+	}
+
+	writel((ulong)xgmac_get_desc(xgmac, XGMAC_DESCRIPTORS_RX - 1, true),
+	       &xgmac->dma_regs->ch0_rxdesc_tail_pointer);
 
 	xgmac->started = true;
 
@@ -809,18 +1020,25 @@ static void xgmac_stop(struct udevice *dev)
 		     XGMAC_DMA_CH0_TX_CONTROL_ST);
 
 	/* Wait for TX all packets to drain out of MTL */
-	start_time = get_timer(0);
+	/*
+	 * On the Veloce emulator the MTL queue debug registers may not
+	 * settle in a reasonable emulated time. Skip the drain poll to
+	 * avoid a 100-second emulated-time hang.
+	 */
+	if (!IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU)) {
+		start_time = get_timer(0);
 
-	while (get_timer(start_time) < XGMAC_TIMEOUT_100MS) {
-		val = readl(&xgmac->mtl_regs->txq0_debug);
+		while (get_timer(start_time) < XGMAC_TIMEOUT_100MS) {
+			val = readl(&xgmac->mtl_regs->txq0_debug);
 
-		trcsts = (val >> XGMAC_MTL_TXQ0_DEBUG_TRCSTS_SHIFT) &
-			  XGMAC_MTL_TXQ0_DEBUG_TRCSTS_MASK;
+			trcsts = (val >> XGMAC_MTL_TXQ0_DEBUG_TRCSTS_SHIFT) &
+				  XGMAC_MTL_TXQ0_DEBUG_TRCSTS_MASK;
 
-		txqsts = val & XGMAC_MTL_TXQ0_DEBUG_TXQSTS;
+			txqsts = val & XGMAC_MTL_TXQ0_DEBUG_TXQSTS;
 
-		if (trcsts != XGMAC_MTL_TXQ0_DEBUG_TRCSTS_READ_STATE && !txqsts)
-			break;
+			if (trcsts != XGMAC_MTL_TXQ0_DEBUG_TRCSTS_READ_STATE && !txqsts)
+				break;
+		}
 	}
 
 	/* Turn off MAC TX and RX */
@@ -830,19 +1048,26 @@ static void xgmac_stop(struct udevice *dev)
 		     XGMAC_MAC_CONF_RE);
 
 	/* Wait for all RX packets to drain out of MTL */
-	start_time = get_timer(0);
+	/*
+	 * On the Veloce emulator the MTL queue debug registers may not
+	 * settle in a reasonable emulated time. Skip the drain poll to
+	 * avoid a 100-second emulated-time hang.
+	 */
+	if (!IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU)) {
+		start_time = get_timer(0);
 
-	while (get_timer(start_time) < XGMAC_TIMEOUT_100MS) {
-		val = readl(&xgmac->mtl_regs->rxq0_debug);
+		while (get_timer(start_time) < XGMAC_TIMEOUT_100MS) {
+			val = readl(&xgmac->mtl_regs->rxq0_debug);
 
-		prxq = (val >> XGMAC_MTL_RXQ0_DEBUG_PRXQ_SHIFT) &
-			XGMAC_MTL_RXQ0_DEBUG_PRXQ_MASK;
+			prxq = (val >> XGMAC_MTL_RXQ0_DEBUG_PRXQ_SHIFT) &
+				XGMAC_MTL_RXQ0_DEBUG_PRXQ_MASK;
 
-		rxqsts = (val >> XGMAC_MTL_RXQ0_DEBUG_RXQSTS_SHIFT) &
-			  XGMAC_MTL_RXQ0_DEBUG_RXQSTS_MASK;
+			rxqsts = (val >> XGMAC_MTL_RXQ0_DEBUG_RXQSTS_SHIFT) &
+				  XGMAC_MTL_RXQ0_DEBUG_RXQSTS_MASK;
 
-		if (!prxq && !rxqsts)
-			break;
+			if (!prxq && !rxqsts)
+				break;
+		}
 	}
 
 	/* Turn off RX DMA */
@@ -861,7 +1086,6 @@ static int xgmac_send(struct udevice *dev, void *packet, int length)
 {
 	struct xgmac_priv *xgmac = dev_get_priv(dev);
 	struct xgmac_desc *tx_desc;
-	unsigned long start_time;
 
 	debug("%s(dev=%p, packet=%p, length=%d):\n", __func__, dev, packet,
 	      length);
@@ -887,12 +1111,22 @@ static int xgmac_send(struct udevice *dev, void *packet, int length)
 	writel((ulong)xgmac_get_desc(xgmac, xgmac->tx_desc_idx, false),
 	       &xgmac->dma_regs->ch0_txdesc_tail_pointer);
 
-	start_time = get_timer(0);
+	if (IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU)) {
+		int i;
 
-	while (get_timer(start_time) < XGMAC_TIMEOUT_100MS) {
-		xgmac->config->ops->xgmac_inval_desc(tx_desc);
-		if (!(readl(&tx_desc->des3) & XGMAC_DESC3_OWN))
-			return 0;
+		for (i = 0; i < XGMAC_EMU_OWN_POLL_COUNT; i++) {
+			xgmac->config->ops->xgmac_inval_desc(tx_desc);
+			if (!(readl(&tx_desc->des3) & XGMAC_DESC3_OWN))
+				return 0;
+		}
+	} else {
+		unsigned long start_time = get_timer(0);
+
+		while (get_timer(start_time) < XGMAC_TIMEOUT_100MS) {
+			xgmac->config->ops->xgmac_inval_desc(tx_desc);
+			if (!(readl(&tx_desc->des3) & XGMAC_DESC3_OWN))
+				return 0;
+		}
 	}
 	debug("%s: TX timeout\n", __func__);
 
@@ -1103,6 +1337,9 @@ static int xgmac_probe(struct udevice *dev)
 	xgmac->dma_regs = (void *)(xgmac->regs + XGMAC_DMA_REGS_BASE);
 
 	xgmac->max_speed = dev_read_u32_default(dev, "max-speed", 0);
+	xgmac->pdma_extcfg = xgmac->config->pdma_extcfg ||
+			     device_is_compatible(dev, "altr,socfpga-dw25gmac") ||
+			     IS_ENABLED(CONFIG_TARGET_SOCFPGA_AGILEX27_SOCDK);
 
 	ret = xgmac_probe_resources_core(dev);
 	if (ret < 0) {
@@ -1201,6 +1438,11 @@ static const struct eth_ops xgmac_ops = {
 
 static const struct udevice_id xgmac_ids[] = {
 	{
+		.compatible = "altr,socfpga-dw25gmac",
+		.data = (ulong)&xgmac_socfpga_config
+	},
+	{
+		/* Agilex5 nodes still use this compatible. */
 		.compatible = "intel,socfpga-dwxgmac",
 		.data = (ulong)&xgmac_socfpga_config
 	},

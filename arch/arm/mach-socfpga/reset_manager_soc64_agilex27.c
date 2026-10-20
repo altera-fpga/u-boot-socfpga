@@ -21,7 +21,8 @@
 #include <linux/printk.h>
 DECLARE_GLOBAL_DATA_PTR;
 
-#define TIMEOUT_300MS     300
+/* FPGA handshake. Poll returns when the ack is set. */
+#define TIMEOUT_300MS     (IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU) ? 50 : 300)
 
 static __always_inline int wait_for_bit(u32 *reg, const u32 mask, bool set,
 					unsigned int timeout_ms)

@@ -26,8 +26,12 @@
 
 #define MAX_EP_CTX_NUM		31
 #define XHCI_ALIGNMENT		64
-/* Generic timeout for XHCI events */
+/* Generic timeout for XHCI events (milliseconds, vs get_timer). */
+#ifdef CONFIG_TARGET_SOCFPGA_EMU
+#define XHCI_TIMEOUT		1000
+#else
 #define XHCI_TIMEOUT		5000
+#endif
 /* Max number of USB devices for any host controller - limit in section 6.1 */
 #define MAX_HC_SLOTS            256
 /* Section 5.3.3 - MaxPorts */
@@ -36,7 +40,11 @@
 /* Up to 16 ms to halt an HC */
 #define XHCI_MAX_HALT_USEC	(16*1000)
 
+#ifdef CONFIG_TARGET_SOCFPGA_EMU
+#define XHCI_MAX_RESET_USEC	(50 * 1000)
+#else
 #define XHCI_MAX_RESET_USEC	(250*1000)
+#endif
 
 /*
  * These bits are Read Only (RO) and should be saved and written to the

@@ -65,6 +65,8 @@ struct xgmac_mac_regs {
 #define XGMAC_MAC_CONF_ACS			BIT(1)
 #define XGMAC_MAC_CONF_TE			BIT(0)
 #define XGMAC_MAC_CONF_RE			BIT(0)
+/* MAC_Rx_Configuration: digital MAC loopback (GMII internal TX↔RX) */
+#define XGMAC_MAC_CONF_LM			BIT(10)
 
 #define XGMAC_MAC_EXT_CONF_HD			BIT(24)
 
@@ -185,6 +187,7 @@ struct xgmac_dma_regs {
 };
 
 #define XGMAC_DMA_MODE_SWR				BIT(0)
+#define XGMAC_DMA_MODE_DSCB				BIT(16)	/* rebuild VDMA desc cache */
 #define XGMAC_DMA_SYSBUS_MODE_WR_OSR_LMT_SHIFT		24
 #define XGMAC_DMA_SYSBUS_MODE_WR_OSR_LMT_MASK		GENMASK(4, 0)
 #define XGMAC_DMA_SYSBUS_MODE_RD_OSR_LMT_SHIFT		16
@@ -211,6 +214,36 @@ struct xgmac_dma_regs {
 #define XGMAC_DMA_CH0_RX_CONTROL_RBSZ_MASK		GENMASK(10, 0)
 #define XGMAC_DMA_CH0_RX_CONTROL_SR			BIT(0)
 
+/*
+ * KM VDMA/PDMA split: RxPBL/TxPBL live in PDMA *EXTCFG (via IND window),
+ * not in VDMA CH_*_CONTROL[21:16] (RAZ). RBSZ is [14:5].
+ */
+#define XGMAC_DMA_IND_CTRL				0x80
+#define XGMAC_DMA_IND_DATA				0x84
+#define XGMAC_DMA_IND_OB				BIT(0)
+#define XGMAC_DMA_IND_CMD_TYPE				BIT(1)	/* 1 = read */
+#define XGMAC_DMA_IND_AOFF_SHIFT			8
+#define XGMAC_DMA_IND_MSEL_SHIFT			24
+#define XGMAC_DMA_IND_MSEL_TXEXTCFG			0
+#define XGMAC_DMA_IND_MSEL_RXEXTCFG			1
+#define XGMAC_DMA_IND_MSEL_TXDESCCTRL			4
+#define XGMAC_DMA_IND_MSEL_RXDESCCTRL			5
+#define XGMAC_PDMA_RXEXTCFG_RXPBL_SHIFT			24
+#define XGMAC_PDMA_RXEXTCFG_RXPBL_MASK			GENMASK(5, 0)
+#define XGMAC_PDMA_RXEXTCFG_RPBLX8			BIT(19)
+#define XGMAC_PDMA_RXEXTCFG_RXPEN			BIT(31)
+#define XGMAC_PDMA_TXEXTCFG_TXPBL_SHIFT			24
+#define XGMAC_PDMA_TXEXTCFG_TXPBL_MASK			GENMASK(5, 0)
+#define XGMAC_PDMA_TXEXTCFG_TPBLX8			BIT(19)
+#define XGMAC_VDMA_DESCCTRL_DCSZ			0x3	/* 256-byte cache */
+#define XGMAC_VDMA_DESCCTRL_DPS_SHIFT			3
+#define XGMAC_VDMA_DESCCTRL_DPS_12			4	/* prefetch at 12/16 */
+/* 0x23: DCSZ=256, DPS=4. Same value as the working 30g Linux driver. */
+#define XGMAC_VDMA_DESCCTRL				(XGMAC_VDMA_DESCCTRL_DCSZ | \
+	(XGMAC_VDMA_DESCCTRL_DPS_12 << XGMAC_VDMA_DESCCTRL_DPS_SHIFT))
+/* KM VDMA: RBSZ occupies [14:5]; [4:0] ignored (same as Linux XGMAC_RBSZ_KM) */
+#define XGMAC_DMA_CH0_RX_CONTROL_RBSZ_KM		GENMASK(14, 5)
+
 /* Descriptors */
 #define XGMAC_DESCRIPTORS_TX		8
 #define XGMAC_DESCRIPTORS_RX		8
@@ -219,6 +252,26 @@ struct xgmac_dma_regs {
 #define XGMAC_RX_BUFFER_SIZE		(XGMAC_DESCRIPTORS_RX * XGMAC_MAX_PACKET_SIZE)
 
 #define XGMAC_RDES3_PKT_LENGTH_MASK	GENMASK(13, 0)
+
+/*
+ * KM Veloce EMU helpers (DDR DMA path; OCRAM workaround retired).
+ * MAC/DMA values from passing board_main.c (DV RGMII cross-loopback).
+ * TxPBL/RxPBL/RXPEN/DCSZ are programmed via PDMA IND (altr,socfpga-dw25gmac),
+ * not by writing classic VDMA CH_*_CONTROL PBL fields (RAZ on KM).
+ */
+#define XGMAC_EMU_MTL_TXQ_OP_MODE	0x000f000a
+#define XGMAC_EMU_MTL_TXQ_STRIDE	0x80
+
+#define XGMAC_EMU_MAC_TX_CFG		0x60013001U	/* 1G ss=011 TE=1 */
+#define XGMAC_EMU_MAC_TX_CFG_2P5G	0x40003001U	/* 2.5G ss=010 TE=1 */
+#define XGMAC_EMU_MAC_RX_CFG		0x2F0D23C1U
+#define XGMAC_EMU_DMA_SYSBUS		0x1F1F1800U
+
+/*
+ * Veloce runs the ARM generic timer at emulated speed, so get_timer()-based
+ * polls map to hours of real time.  Use iteration counts instead.
+ */
+#define XGMAC_EMU_OWN_POLL_COUNT	2000000
 
 struct xgmac_desc {
 	u32 des0;
@@ -237,6 +290,7 @@ struct xgmac_desc {
 
 struct xgmac_config {
 	bool reg_access_always_ok;
+	bool pdma_extcfg;
 	int swr_wait;
 	int config_mac;
 	int config_mac_mdio;
@@ -289,6 +343,7 @@ struct xgmac_priv {
 	bool started;
 	bool reg_access_ok;
 	bool clk_ck_enabled;
+	bool pdma_extcfg;
 };
 
 void xgmac_inval_desc_generic(void *desc);

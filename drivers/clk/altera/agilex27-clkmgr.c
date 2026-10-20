@@ -951,7 +951,8 @@ void agilex27_pll_enable(void)
 	}
 }
 
-#define AGILEX27_PLL_LOCK_TIMEOUT_MS		50
+#define AGILEX27_PLL_LOCK_TIMEOUT_MS \
+	(IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU) ? 5 : 50)
 
 #define AGILEX27_RATE_AUDIT_TOL_PPM		100
 
@@ -1183,7 +1184,8 @@ int agilex27_pll_wait_lock(void)
 }
 
 #define AGILEX27_CLKMGR_BUSY_SETTLE_US	1
-#define AGILEX27_CLKMGR_BUSY_TIMEOUT_MS	20
+#define AGILEX27_CLKMGR_BUSY_TIMEOUT_MS \
+	(IS_ENABLED(CONFIG_TARGET_SOCFPGA_EMU) ? 2 : 20)
 
 void agilex27_disable_boot_clk_bypass(void)
 {

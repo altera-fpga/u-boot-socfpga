@@ -146,7 +146,7 @@
 			};
 		};
 		gmac0: ethernet@d1a0000 {
-			compatible = "intel,socfpga-dwxgmac", "snps,dwxgmac-2.10", "snps,dwxgmac";
+			compatible = "altr,socfpga-dw25gmac", "snps,dwxgmac-2.10", "snps,dwxgmac";
 			reg = <0xd1a0000 0x3500>;
 			interrupts = <0 190 4>;
 			interrupt-names = "macirq";
@@ -157,6 +157,7 @@
 			rx-fifo-depth = <16384>;
 			iommus = <&smmu 1>;
 			altr,sysmgr-syscon = <&sysmgr_hs 0x6C 0>;
+			/* Agilex27 VDMA/PDMA: RxPBL+RXPEN via IND RXEXTCFG */
 			clocks = <&clkmgr AGILEX27_EMAC0_CLK>,
 				 <&clkmgr AGILEX27_EMAC_PTP_CLK>;
 			clock-names = "stmmaceth", "ptp_ref";
@@ -164,7 +165,7 @@
 		};
 
 		gmac1: ethernet@d1b0000 {
-			compatible = "intel,socfpga-dwxgmac", "snps,dwxgmac-2.10", "snps,dwxgmac";
+			compatible = "altr,socfpga-dw25gmac", "snps,dwxgmac-2.10", "snps,dwxgmac";
 			reg = <0xd1b0000 0x3500>;
 			interrupts = <0 207 4>;
 			interrupt-names = "macirq";
@@ -182,7 +183,7 @@
 		};
 
 		gmac2: ethernet@d1c0000 {
-			compatible = "intel,socfpga-dwxgmac", "snps,dwxgmac-2.10", "snps,dwxgmac";
+			compatible = "altr,socfpga-dw25gmac", "snps,dwxgmac-2.10", "snps,dwxgmac";
 			reg = <0xd1c0000 0x3500>;
 			interrupts = <0 224 4>;
 			interrupt-names = "macirq";

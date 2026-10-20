@@ -205,12 +205,69 @@
 	bootph-all;
 };
 
+&gmac0 {
+	status = "okay";
+	max-frame-size = <9000>;
+#ifdef CONFIG_TARGET_SOCFPGA_EMU
+#ifdef CONFIG_SOCFPGA_EMU_GMII_2P5G
+	/* GMII 2.5G fixed-link, no real PHY */
+	phy-mode = "gmii";
+	fixed-link {
+		speed = <2500>;
+		full-duplex;
+	};
+#else
+	/*
+	 * Veloce emulator: EMAC0 RX is cross-wired from EMAC1 TX.
+	 * No PCB RGMII delay and no real PHY/MDIO — use fixed-link.
+	 */
+	phy-mode = "rgmii";
+	fixed-link {
+		speed = <1000>;
+		full-duplex;
+	};
+#endif
+#else
+	/* SoCDK: RGMII delay is in the PHY, MAC internal delay stays off */
+	phy-mode = "rgmii";
+	phy-handle = <&emac0_phy0>;
+
+	mdio0 {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		compatible = "snps,dwxgmac-mdio";
+		emac0_phy0: ethernet-phy@0 {
+			reg = <0>;
+		};
+	};
+#endif
+};
+
 &gmac1 {
 	status = "okay";
+	max-frame-size = <9000>;
+#ifdef CONFIG_TARGET_SOCFPGA_EMU
+#ifdef CONFIG_SOCFPGA_EMU_GMII_2P5G
+	phy-mode = "gmii";
+	fixed-link {
+		speed = <2500>;
+		full-duplex;
+	};
+#else
+	/*
+	 * Veloce emulator: EMAC1 TX is cross-wired to EMAC0 RX.
+	 * No PCB RGMII delay and no real PHY/MDIO — use fixed-link.
+	 */
+	phy-mode = "rgmii";
+	fixed-link {
+		speed = <1000>;
+		full-duplex;
+	};
+#endif
+#else
+	/* SoCDK: RGMII delay is in the PHY, MAC internal delay stays off */
 	phy-mode = "rgmii";
 	phy-handle = <&emac1_phy0>;
-
-	max-frame-size = <9000>;
 
 	mdio0 {
 		#address-cells = <1>;
@@ -220,8 +277,29 @@
 			reg = <1>;
 		};
 	};
+#endif
 };
 
+#ifdef CONFIG_TARGET_SOCFPGA_EMU
+&gmac2 {
+	status = "okay";
+	max-frame-size = <9000>;
+#ifdef CONFIG_SOCFPGA_EMU_GMII_2P5G
+	phy-mode = "gmii";
+	fixed-link {
+		speed = <2500>;
+		full-duplex;
+	};
+#else
+	/* No PCB RGMII delay; RGMII 1G fixed-link, or GMII when selected */
+	phy-mode = "rgmii";
+	fixed-link {
+		speed = <1000>;
+		full-duplex;
+	};
+#endif
+};
+#else
 &gmac2 {
 	status = "okay";
 	phy-mode = "rgmii";
@@ -238,6 +316,7 @@
 		};
 	};
 };
+#endif
 
 #if !defined(CONFIG_SOCFPGA_SECURE_VAB_AUTH)
 &fdt_0_blob {

@@ -671,7 +671,7 @@ static int boot_from_devices(struct spl_image_info *spl_image,
 
 void board_init_r(gd_t *dummy1, ulong dummy2)
 {
-	u32 spl_boot_list[] = {
+	u32 spl_boot_list[SPL_BOOT_LIST_LEN] = {
 		BOOT_DEVICE_NONE,
 		BOOT_DEVICE_NONE,
 		BOOT_DEVICE_NONE,

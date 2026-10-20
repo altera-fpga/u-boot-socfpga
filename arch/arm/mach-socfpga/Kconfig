@@ -199,6 +199,17 @@ config TARGET_SOCFPGA_EMU
 	  Enable a build that is bootable only on the SoCFPGA emulation
 	  platform, used for pre-silicon software bring-up and testing.
 
+config SOCFPGA_EMU_GMII_2P5G
+	bool "Agilex27 EMU boot in GMII 2.5G mode (optional)"
+	depends on TARGET_SOCFPGA_EMU && TARGET_SOCFPGA_AGILEX27_SOCDK
+	help
+	  Boot for GMII 2.5G:
+	    phy_intf_sel=0 (GMII), gmii_txclk_source=1 (PHY phy_clk_tx_i)
+	    → SysMgr write 0x4 at 0x0D2B006C/74/7C (EL3/SPL only)
+	    USEFPGA=1, phy-mode=gmii, fixed-link 2500.
+	  Leave disabled for default RGMII 1G.
+	  VIP must drive phy_clk_tx_i at 312.5 MHz.
+
 config TARGET_SOCFPGA_AGILEX5_MODULAR
 	bool "Enable build that bootable only on Agilex5 Modular DevKit"
 	help
