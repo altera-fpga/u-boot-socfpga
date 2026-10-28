@@ -762,6 +762,8 @@ static int display_dcmf_status(int argc, char * const argv[])
 {
 	int i, ret;
 	u16 status[4];
+	struct rsu_status_info info;
+	int crt_dcmf;
 
 	if (argc != 1)
 		return CMD_RET_USAGE;
@@ -769,14 +771,29 @@ static int display_dcmf_status(int argc, char * const argv[])
 	if (rsu_init(NULL))
 		return CMD_RET_FAILURE;
 
+	/*
+	 * Status is relative to the currently loaded DCMF (CRT index from
+	 * SDM RSU status version). Print that index so "Matches" /
+	 * "Does not match" is unambiguous (see ES-14950).
+	 */
+	ret = rsu_status_log(&info);
+	if (ret) {
+		rsu_exit();
+		return CMD_RET_FAILURE;
+	}
+	crt_dcmf = RSU_VERSION_CRT_DCMF_IDX(info.version);
+
 	ret = rsu_dcmf_status(status);
 	rsu_exit();
 
 	if (ret)
 		return CMD_RET_FAILURE;
 
+	printf("Loaded DCMF: %d\n", crt_dcmf);
 	for (i = 0; i < 4; i++)
-		printf("DCMF%d: %s\n", i, status[i] ? "Corrupted" : "OK");
+		printf("DCMF%d: %s\n", i,
+		       status[i] ? "Does not match loaded DCMF" :
+				   "Matches loaded DCMF");
 
 	return CMD_RET_SUCCESS;
 }
@@ -1037,7 +1054,7 @@ U_BOOT_CMD(rsu, 5, 1, do_rsu,
 	   "clear_error_status - clear the RSU error status\n"
 	   "reset_retry_counter - reset the RSU retry counter\n"
 	   "display_dcmf_version - display DCMF versions and store them for SMC handler usage\n"
-	   "display_dcmf_status - display DCMF status and store it for SMC handler usage\n"
+	   "display_dcmf_status - display DCMF match vs loaded DCMF and store status for SMC\n"
 	   "display_max_retry - display max_retry parameter, and store it for SMC handler usage\n"
 	   "restore_spt <address> - restore SPT from an address\n"
 	   "save_spt <address> - save SPT to an address\n"

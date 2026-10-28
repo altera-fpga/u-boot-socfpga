@@ -1110,14 +1110,14 @@ static int copy_dcmf_status_to_smc(u16 *status)
 }
 
 /**
- * rsu_dcmf_status() - retrieve the decision firmware status
+ * rsu_dcmf_status() - retrieve the decision firmware match status
  * @status: pointer to where the statuses will be stored
  *
- * This function is used to determine whether decision firmware copies are
- * corrupted in flash, with the currently used decision firmware being used as
- * reference. The status is an array of 4 values, one for each decision
- * firmware copy. A 0 means the copy is fine, anything else means the copy is
- * corrupted. The status is also reported to the SMC handler.
+ * Compare each decision firmware copy in flash against the currently used
+ * DCMF (used as reference). The status is an array of 4 values, one per
+ * copy. A 0 means the copy matches the loaded DCMF; anything else means it
+ * differs. The loaded slot's status is always 0 (it is the reference). Values
+ * are also reported to the SMC handler for Linux sysfs.
  *
  * Returns: 0 on success, or error code
  */

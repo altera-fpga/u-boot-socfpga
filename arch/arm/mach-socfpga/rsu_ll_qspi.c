@@ -2047,14 +2047,15 @@ static int dcmf_version(__u32 *versions)
 }
 
 /**
- * dcmf_status() - determine if decision dcmfs are corrupted
+ * dcmf_status() - compare decision DCMF copies to the currently used one
  * @status: pointer to where the status will be stored
  *
- * This function is used to determine whether decision firmware copies are
- * corrupted in flash, with the currently used decision firmware being used as
- * reference. The status is an array of 4 values, one for each decision
- * firmware copy. A 0 means the copy is fine, anything else means the copy is
- * corrupted.
+ * Compare each decision firmware copy in flash against the currently used
+ * DCMF (CRT index from SDM RSU status). The status is an array of 4 values,
+ * one per copy. A 0 means the copy matches the loaded DCMF; anything else
+ * means it differs. The loaded slot itself is always reported as matching
+ * (it is the reference and is not compared to itself). This is a relative
+ * match check, not an absolute integrity verdict from SDM.
  *
  * Returns: 0 on success, or error code
  */
